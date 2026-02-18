@@ -1,10 +1,12 @@
 //! Summary file generation for loop termination.
 //!
-//! Per spec: "On termination, the orchestrator writes `.agent/summary.md`"
+//! Per spec: "On termination, the orchestrator writes `.ralph/agent/summary.md`"
 //! with status, iterations, duration, task list, events summary, and commit info.
 
 use crate::event_logger::EventHistory;
 use crate::event_loop::{LoopState, TerminationReason};
+use crate::landing::LandingResult;
+use crate::loop_context::LoopContext;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -38,18 +40,36 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct SummaryWriter {
     path: PathBuf,
+    /// Path to the events file for reading history.
+    /// If None, uses the default path relative to current directory.
+    events_path: Option<PathBuf>,
 }
 
 impl Default for SummaryWriter {
     fn default() -> Self {
-        Self::new(".agent/summary.md")
+        Self::new(".ralph/agent/summary.md")
     }
 }
 
 impl SummaryWriter {
     /// Creates a new summary writer with the given path.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            events_path: None,
+        }
+    }
+
+    /// Creates a summary writer using paths from a LoopContext.
+    ///
+    /// This ensures the writer outputs to the correct location and reads
+    /// events from the correct events file when running in a worktree
+    /// or other isolated workspace.
+    pub fn from_context(context: &LoopContext) -> Self {
+        Self {
+            path: context.summary_path(),
+            events_path: Some(context.events_path()),
+        }
     }
 
     /// Writes the summary file based on loop state and termination reason.
@@ -62,22 +82,43 @@ impl SummaryWriter {
         scratchpad_path: Option<&Path>,
         final_commit: Option<&str>,
     ) -> io::Result<()> {
-        // Ensure parent directory exists
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let content = self.generate_content(reason, state, scratchpad_path, final_commit);
-        fs::write(&self.path, content)
+        self.write_with_landing(reason, state, scratchpad_path, final_commit, None)
     }
 
-    /// Generates the markdown content for the summary.
-    fn generate_content(
+    /// Writes the summary file with optional landing information.
+    ///
+    /// This is called by the orchestrator when the loop terminates with landing.
+    pub fn write_with_landing(
         &self,
         reason: &TerminationReason,
         state: &LoopState,
         scratchpad_path: Option<&Path>,
         final_commit: Option<&str>,
+        landing: Option<&LandingResult>,
+    ) -> io::Result<()> {
+        // Ensure parent directory exists
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let content = self.generate_content_with_landing(
+            reason,
+            state,
+            scratchpad_path,
+            final_commit,
+            landing,
+        );
+        fs::write(&self.path, content)
+    }
+
+    /// Generates the markdown content for the summary with optional landing info.
+    fn generate_content_with_landing(
+        &self,
+        reason: &TerminationReason,
+        state: &LoopState,
+        scratchpad_path: Option<&Path>,
+        final_commit: Option<&str>,
+        landing: Option<&LandingResult>,
     ) -> String {
         let mut content = String::new();
 
@@ -95,7 +136,7 @@ impl SummaryWriter {
 
         // Cost (if tracked)
         if state.cumulative_cost > 0.0 {
-            content.push_str(&format!("**Cost:** ${:.2}\n", state.cumulative_cost));
+            content.push_str(&format!("**Est. cost:** ${:.2}\n", state.cumulative_cost));
         }
 
         // Tasks section (read from scratchpad if available)
@@ -120,6 +161,49 @@ impl SummaryWriter {
             content.push('\n');
         }
 
+        // Landing section (if landing was performed)
+        if let Some(landing_result) = landing {
+            content.push('\n');
+            content.push_str("## Landing\n\n");
+
+            if landing_result.committed {
+                content.push_str(&format!(
+                    "- **Auto-committed:** Yes ({})\n",
+                    landing_result.commit_sha.as_deref().unwrap_or("unknown")
+                ));
+            } else {
+                content.push_str("- **Auto-committed:** No (working tree was clean)\n");
+            }
+
+            content.push_str(&format!(
+                "- **Handoff:** `{}`\n",
+                landing_result.handoff_path.display()
+            ));
+
+            if !landing_result.open_tasks.is_empty() {
+                content.push_str(&format!(
+                    "- **Open tasks:** {}\n",
+                    landing_result.open_tasks.len()
+                ));
+            }
+
+            if landing_result.stashes_cleared > 0 {
+                content.push_str(&format!(
+                    "- **Stashes cleared:** {}\n",
+                    landing_result.stashes_cleared
+                ));
+            }
+
+            content.push_str(&format!(
+                "- **Working tree clean:** {}\n",
+                if landing_result.working_tree_clean {
+                    "Yes"
+                } else {
+                    "No"
+                }
+            ));
+        }
+
         content
     }
 
@@ -135,6 +219,7 @@ impl SummaryWriter {
             TerminationReason::ValidationFailure => "Failed: too many malformed JSONL events",
             TerminationReason::Stopped => "Stopped manually",
             TerminationReason::Interrupted => "Interrupted by signal",
+            TerminationReason::RestartRequested => "Restarting by human request",
         }
     }
 
@@ -161,7 +246,10 @@ impl SummaryWriter {
 
     /// Summarizes events from the event history file.
     fn summarize_events(&self) -> String {
-        let history = EventHistory::default_path();
+        let history = match &self.events_path {
+            Some(path) => EventHistory::new(path),
+            None => EventHistory::default_path(),
+        };
 
         let records = match history.read_all() {
             Ok(r) => r,
@@ -226,8 +314,11 @@ mod tests {
             task_block_counts: std::collections::HashMap::new(),
             abandoned_tasks: Vec::new(),
             abandoned_task_redispatches: 0,
-            completion_confirmations: 0,
             consecutive_malformed_events: 0,
+            completion_requested: false,
+            hat_activation_counts: std::collections::HashMap::new(),
+            exhausted_hats: std::collections::HashSet::new(),
+            last_checkin_at: None,
         }
     }
 
@@ -292,17 +383,18 @@ More text here.
         let writer = SummaryWriter::default();
         let state = test_state();
 
-        let content = writer.generate_content(
+        let content = writer.generate_content_with_landing(
             &TerminationReason::CompletionPromise,
             &state,
             None,
             Some("abc1234: feat(auth): add tokens"),
+            None,
         );
 
         assert!(content.contains("# Loop Summary"));
         assert!(content.contains("**Status:** Completed successfully"));
         assert!(content.contains("**Iterations:** 12"));
-        assert!(content.contains("**Cost:** $1.50"));
+        assert!(content.contains("**Est. cost:** $1.50"));
         assert!(content.contains("## Tasks"));
         assert!(content.contains("## Events"));
         assert!(content.contains("## Final Commit"));
@@ -324,5 +416,41 @@ More text here.
         assert!(path.exists());
         let content = fs::read_to_string(path).unwrap();
         assert!(content.contains("# Loop Summary"));
+    }
+
+    #[test]
+    fn test_write_with_landing() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("summary.md");
+
+        let writer = SummaryWriter::new(&path);
+        let state = test_state();
+
+        let landing = LandingResult {
+            committed: true,
+            commit_sha: Some("abc1234".to_string()),
+            handoff_path: tmp.path().join("handoff.md"),
+            open_tasks: vec!["task-1".to_string(), "task-2".to_string()],
+            stashes_cleared: 2,
+            working_tree_clean: true,
+        };
+
+        writer
+            .write_with_landing(
+                &TerminationReason::CompletionPromise,
+                &state,
+                None,
+                None,
+                Some(&landing),
+            )
+            .unwrap();
+
+        let content = fs::read_to_string(path).unwrap();
+        assert!(content.contains("## Landing"));
+        assert!(content.contains("**Auto-committed:** Yes (abc1234)"));
+        assert!(content.contains("**Handoff:**"));
+        assert!(content.contains("**Open tasks:** 2"));
+        assert!(content.contains("**Stashes cleared:** 2"));
+        assert!(content.contains("**Working tree clean:** Yes"));
     }
 }

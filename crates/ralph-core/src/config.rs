@@ -6,7 +6,7 @@
 use ralph_proto::Topic;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::debug;
 
 /// Top-level configuration for Ralph Orchestrator.
@@ -45,7 +45,7 @@ pub struct RalphConfig {
     // These map to nested v2 fields for backwards compatibility.
     // ─────────────────────────────────────────────────────────────────────────
     /// V1 field: Backend CLI (maps to cli.backend).
-    /// Values: "claude", "kiro", "gemini", "codex", "amp", "auto", or "custom".
+    /// Values: "claude", "kiro", "gemini", "codex", "amp", "pi", "auto", or "custom".
     #[serde(default)]
     pub agent: Option<String>,
 
@@ -113,6 +113,26 @@ pub struct RalphConfig {
     /// TUI configuration.
     #[serde(default)]
     pub tui: TuiConfig,
+
+    /// Memories configuration for persistent learning across sessions.
+    #[serde(default)]
+    pub memories: MemoriesConfig,
+
+    /// Tasks configuration for runtime work tracking.
+    #[serde(default)]
+    pub tasks: TasksConfig,
+
+    /// Skills configuration for the skill discovery and injection system.
+    #[serde(default)]
+    pub skills: SkillsConfig,
+
+    /// Feature flags for optional capabilities.
+    #[serde(default)]
+    pub features: FeaturesConfig,
+
+    /// RObot (Ralph-Orchestrator bot) configuration for Telegram-based interaction.
+    #[serde(default, rename = "RObot")]
+    pub robot: RobotConfig,
 }
 
 fn default_true() -> bool {
@@ -148,6 +168,16 @@ impl Default for RalphConfig {
             suppress_warnings: false,
             // TUI
             tui: TuiConfig::default(),
+            // Memories
+            memories: MemoriesConfig::default(),
+            // Tasks
+            tasks: TasksConfig::default(),
+            // Skills
+            skills: SkillsConfig::default(),
+            // Features
+            features: FeaturesConfig::default(),
+            // RObot (Ralph-Orchestrator bot)
+            robot: RobotConfig::default(),
         }
     }
 }
@@ -212,7 +242,12 @@ impl RalphConfig {
         let path_ref = path.as_ref();
         debug!(path = %path_ref.display(), "Loading configuration from file");
         let content = std::fs::read_to_string(path_ref)?;
-        let config: Self = serde_yaml::from_str(&content)?;
+        Self::parse_yaml(&content)
+    }
+
+    /// Parses configuration from a YAML string.
+    pub fn parse_yaml(content: &str) -> Result<Self, ConfigError> {
+        let config: Self = serde_yaml::from_str(content)?;
         debug!(
             backend = %config.cli.backend,
             has_v1_fields = config.agent.is_some(),
@@ -289,6 +324,20 @@ impl RalphConfig {
             normalized_count += 1;
         }
 
+        // Merge extra_instructions into instructions for each hat
+        for (hat_id, hat) in &mut self.hats {
+            if !hat.extra_instructions.is_empty() {
+                for fragment in hat.extra_instructions.drain(..) {
+                    if !hat.instructions.ends_with('\n') {
+                        hat.instructions.push('\n');
+                    }
+                    hat.instructions.push_str(&fragment);
+                }
+                debug!(hat = %hat_id, "Merged extra_instructions into hat instructions");
+                normalized_count += 1;
+            }
+        }
+
         if normalized_count > 0 {
             debug!(
                 fields_normalized = normalized_count,
@@ -324,6 +373,9 @@ impl RalphConfig {
                 field1: "event_loop.prompt".to_string(),
                 field2: "event_loop.prompt_file".to_string(),
             });
+        }
+        if self.event_loop.completion_promise.trim().is_empty() {
+            return Err(ConfigError::InvalidCompletionPromise);
         }
 
         // Check custom backend has a command
@@ -361,6 +413,15 @@ impl RalphConfig {
             });
         }
 
+        if let Some(threshold) = self.event_loop.mutation_score_warn_threshold
+            && !(0.0..=100.0).contains(&threshold)
+        {
+            warnings.push(ConfigWarning::InvalidValue {
+                field: "event_loop.mutation_score_warn_threshold".to_string(),
+                message: "Value must be between 0 and 100".to_string(),
+            });
+        }
+
         // Check adapter tool_permissions (dropped field)
         if self.adapters.claude.tool_permissions.is_some()
             || self.adapters.gemini.tool_permissions.is_some()
@@ -372,6 +433,9 @@ impl RalphConfig {
                 reason: "CLI tool manages its own permissions".to_string(),
             });
         }
+
+        // Validate RObot config
+        self.robot.validate()?;
 
         // Check for required description field on all hats
         for (hat_id, hat_config) in &self.hats {
@@ -486,7 +550,7 @@ pub struct EventLoopConfig {
     #[serde(default = "default_prompt_file")]
     pub prompt_file: String,
 
-    /// String that signals loop completion.
+    /// Event topic that signals loop completion (must be emitted via `ralph emit`).
     #[serde(default = "default_completion_promise")]
     pub completion_promise: String,
 
@@ -505,6 +569,11 @@ pub struct EventLoopConfig {
     #[serde(default = "default_max_failures")]
     pub max_consecutive_failures: u32,
 
+    /// Delay in seconds before starting the next iteration.
+    /// Skipped when the next iteration is triggered by a human event.
+    #[serde(default)]
+    pub cooldown_delay_seconds: u64,
+
     /// Starting hat for multi-hat mode (deprecated, use starting_event instead).
     pub starting_hat: Option<String>,
 
@@ -518,6 +587,21 @@ pub struct EventLoopConfig {
     /// If not specified and hats are defined, Ralph will determine the appropriate
     /// event from the hat topology.
     pub starting_event: Option<String>,
+
+    /// Warn when mutation testing score drops below this percentage (0-100).
+    ///
+    /// Warning-only: build.done is still accepted even if below threshold.
+    #[serde(default)]
+    pub mutation_score_warn_threshold: Option<f64>,
+
+    /// When true, LOOP_COMPLETE does not terminate the loop.
+    ///
+    /// Instead of exiting, the loop injects a `task.resume` event and continues
+    /// idling until new work arrives (human guidance, Telegram commands, etc.).
+    /// The loop will only terminate on hard limits (max_iterations, max_runtime,
+    /// max_cost), consecutive failures, or explicit interrupt/stop.
+    #[serde(default)]
+    pub persistent: bool,
 }
 
 fn default_prompt_file() -> String {
@@ -550,8 +634,11 @@ impl Default for EventLoopConfig {
             max_runtime_seconds: default_max_runtime(),
             max_cost_usd: None,
             max_consecutive_failures: default_max_failures(),
+            cooldown_delay_seconds: 0,
             starting_hat: None,
             starting_event: None,
+            mutation_score_warn_threshold: None,
+            persistent: false,
         }
     }
 }
@@ -574,21 +661,32 @@ pub struct CoreConfig {
     /// Per spec: These are always present regardless of hat.
     #[serde(default = "default_guardrails")]
     pub guardrails: Vec<String>,
+
+    /// Root directory for workspace-relative paths (.ralph/, specs, etc.).
+    ///
+    /// All relative paths (scratchpad, specs_dir, memories) are resolved relative
+    /// to this directory. Defaults to the current working directory.
+    ///
+    /// This is especially important for E2E tests that run in isolated workspaces.
+    #[serde(skip)]
+    pub workspace_root: std::path::PathBuf,
 }
 
 fn default_scratchpad() -> String {
-    ".agent/scratchpad.md".to_string()
+    ".ralph/agent/scratchpad.md".to_string()
 }
 
 fn default_specs_dir() -> String {
-    "./specs/".to_string()
+    ".ralph/specs/".to_string()
 }
 
 fn default_guardrails() -> Vec<String> {
     vec![
         "Fresh context each iteration - scratchpad is memory".to_string(),
         "Don't assume 'not implemented' - search first".to_string(),
-        "Backpressure is law - tests/typecheck/lint must pass".to_string(),
+        "Backpressure is law - tests/typecheck/lint/audit must pass".to_string(),
+        "Confidence protocol: score decisions 0-100. >80 proceed autonomously; 50-80 proceed + document in .ralph/agent/decisions.md; <50 choose safe default + document".to_string(),
+        "Commit atomically - one logical change per commit, capture the why".to_string(),
     ]
 }
 
@@ -598,6 +696,34 @@ impl Default for CoreConfig {
             scratchpad: default_scratchpad(),
             specs_dir: default_specs_dir(),
             guardrails: default_guardrails(),
+            workspace_root: std::env::var("RALPH_WORKSPACE_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                }),
+        }
+    }
+}
+
+impl CoreConfig {
+    /// Sets the workspace root for resolving relative paths.
+    ///
+    /// This is used by E2E tests to point to their isolated test workspace.
+    pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace_root = root.into();
+        self
+    }
+
+    /// Resolves a relative path against the workspace root.
+    ///
+    /// If the path is already absolute, it is returned as-is.
+    /// Otherwise, it is joined with the workspace root.
+    pub fn resolve_path(&self, relative: &str) -> std::path::PathBuf {
+        let path = std::path::Path::new(relative);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
         }
     }
 }
@@ -605,11 +731,12 @@ impl Default for CoreConfig {
 /// CLI backend configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliConfig {
-    /// Backend to use: "claude", "kiro", "gemini", "codex", "amp", or "custom".
+    /// Backend to use: "claude", "kiro", "gemini", "codex", "amp", "pi", or "custom".
     #[serde(default = "default_backend")]
     pub backend: String,
 
-    /// Custom command (for backend: "custom").
+    /// Command override. Required for "custom" backend.
+    /// For named backends, overrides the default binary path.
     pub command: Option<String>,
 
     /// How to pass prompts: "arg" or "stdin".
@@ -674,6 +801,274 @@ pub struct TuiConfig {
     /// Prefix key combination (e.g., "ctrl-a", "ctrl-b").
     #[serde(default = "default_prefix_key")]
     pub prefix_key: String,
+}
+
+/// Memory injection mode.
+///
+/// Controls how memories are injected into agent context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InjectMode {
+    /// Ralph automatically injects memories at the start of each iteration.
+    #[default]
+    Auto,
+    /// Agent must explicitly run `ralph memory search` to access memories.
+    Manual,
+    /// Memories feature is disabled.
+    None,
+}
+
+impl std::fmt::Display for InjectMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Manual => write!(f, "manual"),
+            Self::None => write!(f, "none"),
+        }
+    }
+}
+
+/// Memories configuration.
+///
+/// Controls the persistent learning system that allows Ralph to accumulate
+/// wisdom across sessions. Memories are stored in `.ralph/agent/memories.md`.
+///
+/// When enabled, the memories skill is automatically injected to teach
+/// agents how to create and search memories (skill injection is implicit).
+///
+/// Example configuration:
+/// ```yaml
+/// memories:
+///   enabled: true
+///   inject: auto
+///   budget: 2000
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoriesConfig {
+    /// Whether the memories feature is enabled.
+    ///
+    /// When true, memories are injected and the skill is taught to the agent.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// How memories are injected into agent context.
+    #[serde(default)]
+    pub inject: InjectMode,
+
+    /// Maximum tokens to inject (0 = unlimited).
+    ///
+    /// When set, memories are truncated to fit within this budget.
+    #[serde(default)]
+    pub budget: usize,
+
+    /// Filter configuration for memory injection.
+    #[serde(default)]
+    pub filter: MemoriesFilter,
+}
+
+impl Default for MemoriesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true, // Memories enabled by default
+            inject: InjectMode::Auto,
+            budget: 0,
+            filter: MemoriesFilter::default(),
+        }
+    }
+}
+
+/// Filter configuration for memory injection.
+///
+/// Controls which memories are included when priming context.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoriesFilter {
+    /// Filter by memory types (empty = all types).
+    #[serde(default)]
+    pub types: Vec<String>,
+
+    /// Filter by tags (empty = all tags).
+    #[serde(default)]
+    pub tags: Vec<String>,
+
+    /// Only include memories from the last N days (0 = no time limit).
+    #[serde(default)]
+    pub recent: u32,
+}
+
+/// Tasks configuration.
+///
+/// Controls the runtime task tracking system that allows Ralph to manage
+/// work items across iterations. Tasks are stored in `.ralph/agent/tasks.jsonl`.
+///
+/// When enabled, tasks replace scratchpad for loop completion verification.
+///
+/// Example configuration:
+/// ```yaml
+/// tasks:
+///   enabled: true
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TasksConfig {
+    /// Whether the tasks feature is enabled.
+    ///
+    /// When true, tasks are used for loop completion verification.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for TasksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true, // Tasks enabled by default
+        }
+    }
+}
+
+/// Skills configuration.
+///
+/// Controls the skill discovery and injection system that makes tool
+/// knowledge and domain expertise available to agents during loops.
+///
+/// Skills use a two-tier injection model: a compact skill index is always
+/// present in every prompt, and the agent loads full skill content on demand
+/// via `ralph tools skill load <name>`.
+///
+/// Example configuration:
+/// ```yaml
+/// skills:
+///   enabled: true
+///   dirs:
+///     - ".claude/skills"
+///   overrides:
+///     pdd:
+///       enabled: false
+///     memories:
+///       auto_inject: true
+///       hats: ["ralph"]
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillsConfig {
+    /// Whether the skills system is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Directories to scan for skill files.
+    /// Relative paths resolved against workspace root.
+    #[serde(default)]
+    pub dirs: Vec<PathBuf>,
+
+    /// Per-skill overrides keyed by skill name.
+    #[serde(default)]
+    pub overrides: HashMap<String, SkillOverride>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true, // Skills enabled by default
+            dirs: vec![],
+            overrides: HashMap::new(),
+        }
+    }
+}
+
+/// Per-skill configuration override.
+///
+/// Allows enabling/disabling individual skills and overriding their
+/// frontmatter fields (hats, backends, tags, auto_inject).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SkillOverride {
+    /// Disable a discovered skill.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+
+    /// Restrict skill to specific hats.
+    #[serde(default)]
+    pub hats: Vec<String>,
+
+    /// Restrict skill to specific backends.
+    #[serde(default)]
+    pub backends: Vec<String>,
+
+    /// Tags for categorization.
+    #[serde(default)]
+    pub tags: Vec<String>,
+
+    /// Inject full content into prompt (not just index entry).
+    #[serde(default)]
+    pub auto_inject: Option<bool>,
+}
+
+/// Preflight check configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PreflightConfig {
+    /// Whether to run preflight checks before `ralph run`.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Whether to treat warnings as failures.
+    #[serde(default)]
+    pub strict: bool,
+
+    /// Specific checks to skip (by name). Empty = run all checks.
+    #[serde(default)]
+    pub skip: Vec<String>,
+}
+
+/// Feature flags for optional Ralph capabilities.
+///
+/// Example configuration:
+/// ```yaml
+/// features:
+///   parallel: true  # Enable parallel loops via git worktrees
+///   auto_merge: false  # Auto-merge worktree branches on completion
+///   preflight:
+///     enabled: false      # Opt-in: run preflight checks before `ralph run`
+///     strict: false       # Treat warnings as failures
+///     skip: ["telegram"]  # Skip specific checks by name
+///   loop_naming:
+///     format: human-readable  # or "timestamp" for legacy format
+///     max_length: 50
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeaturesConfig {
+    /// Whether parallel loops are enabled.
+    ///
+    /// When true (default), if another loop holds the lock, Ralph spawns
+    /// a parallel loop in a git worktree. When false, Ralph errors instead.
+    #[serde(default = "default_true")]
+    pub parallel: bool,
+
+    /// Whether to automatically merge worktree branches on completion.
+    ///
+    /// When false (default), completed worktree loops queue for manual merge.
+    /// When true, Ralph automatically merges the worktree branch into the
+    /// main branch after a parallel loop completes.
+    #[serde(default)]
+    pub auto_merge: bool,
+
+    /// Loop naming configuration for worktree branches.
+    ///
+    /// Controls how loop IDs are generated for parallel loops.
+    /// Default uses human-readable format: `fix-header-swift-peacock`
+    /// Legacy timestamp format: `ralph-YYYYMMDD-HHMMSS-XXXX`
+    #[serde(default)]
+    pub loop_naming: crate::loop_name::LoopNamingConfig,
+
+    /// Preflight check configuration.
+    #[serde(default)]
+    pub preflight: PreflightConfig,
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            parallel: true,    // Parallel loops enabled by default
+            auto_merge: false, // Auto-merge disabled by default for safety
+            loop_naming: crate::loop_name::LoopNamingConfig::default(),
+            preflight: PreflightConfig::default(),
+        }
+    }
 }
 
 fn default_prefix_key() -> String {
@@ -764,16 +1159,30 @@ pub struct EventMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HatBackend {
-    /// Named backend (e.g., "claude", "gemini", "kiro").
-    Named(String),
-    /// Kiro agent with custom agent name.
+    // Order matters for serde untagged - most specific first
+    /// Kiro agent with custom agent name and optional args.
     KiroAgent {
         #[serde(rename = "type")]
         backend_type: String,
         agent: String,
+        #[serde(default)]
+        args: Vec<String>,
     },
+    /// Named backend with args (has `type` but no `agent`).
+    NamedWithArgs {
+        #[serde(rename = "type")]
+        backend_type: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Simple named backend (string form).
+    Named(String),
     /// Custom backend with command and args.
-    Custom { command: String, args: Vec<String> },
+    Custom {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 impl HatBackend {
@@ -781,6 +1190,7 @@ impl HatBackend {
     pub fn to_cli_backend(&self) -> String {
         match self {
             HatBackend::Named(name) => name.clone(),
+            HatBackend::NamedWithArgs { backend_type, .. } => backend_type.clone(),
             HatBackend::KiroAgent { .. } => "kiro".to_string(),
             HatBackend::Custom { .. } => "custom".to_string(),
         }
@@ -810,6 +1220,25 @@ pub struct HatConfig {
     #[serde(default)]
     pub instructions: String,
 
+    /// Additional instruction fragments appended to `instructions`.
+    ///
+    /// Use with YAML anchors to share common instruction blocks across hats:
+    /// ```yaml
+    /// _confidence_protocol: &confidence_protocol |
+    ///   ### Confidence-Based Decision Protocol
+    ///   ...
+    ///
+    /// hats:
+    ///   architect:
+    ///     instructions: |
+    ///       ## ARCHITECT MODE
+    ///       ...
+    ///     extra_instructions:
+    ///       - *confidence_protocol
+    /// ```
+    #[serde(default)]
+    pub extra_instructions: Vec<String>,
+
     /// Backend to use for this hat (inherits from cli.backend if not specified).
     #[serde(default)]
     pub backend: Option<HatBackend>,
@@ -817,6 +1246,12 @@ pub struct HatConfig {
     /// Default event to publish if hat forgets to write an event.
     #[serde(default)]
     pub default_publishes: Option<String>,
+
+    /// Maximum number of times this hat may be activated in a single loop run.
+    ///
+    /// When the limit is exceeded, the orchestrator publishes `<hat_id>.exhausted`
+    /// instead of activating the hat again.
+    pub max_activations: Option<u32>,
 }
 
 impl HatConfig {
@@ -831,6 +1266,109 @@ impl HatConfig {
     }
 }
 
+/// RObot (Ralph-Orchestrator bot) configuration.
+///
+/// Enables bidirectional communication between AI agents and humans
+/// during orchestration loops. When enabled, agents can emit `human.interact`
+/// events to request clarification (blocking the loop), and humans can
+/// send proactive guidance via Telegram.
+///
+/// Example configuration:
+/// ```yaml
+/// RObot:
+///   enabled: true
+///   timeout_seconds: 300
+///   checkin_interval_seconds: 120  # Optional: send status every 2 min
+///   telegram:
+///     bot_token: "..."  # Or set RALPH_TELEGRAM_BOT_TOKEN env var
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RobotConfig {
+    /// Whether the RObot is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Timeout in seconds for waiting on human responses.
+    /// Required when enabled (no default — must be explicit).
+    pub timeout_seconds: Option<u64>,
+
+    /// Interval in seconds between periodic check-in messages sent via Telegram.
+    /// When set, Ralph sends a status message every N seconds so the human
+    /// knows it's still working. If `None`, no check-ins are sent.
+    pub checkin_interval_seconds: Option<u64>,
+
+    /// Telegram bot configuration.
+    #[serde(default)]
+    pub telegram: Option<TelegramBotConfig>,
+}
+
+impl RobotConfig {
+    /// Validates the RObot config. Returns an error if enabled but misconfigured.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+
+        if self.timeout_seconds.is_none() {
+            return Err(ConfigError::RobotMissingField {
+                field: "RObot.timeout_seconds".to_string(),
+                hint: "timeout_seconds is required when RObot is enabled".to_string(),
+            });
+        }
+
+        // Bot token must be available from config, keychain, or env var
+        if self.resolve_bot_token().is_none() {
+            return Err(ConfigError::RobotMissingField {
+                field: "RObot.telegram.bot_token".to_string(),
+                hint: "Run `ralph bot onboard --telegram`, set RALPH_TELEGRAM_BOT_TOKEN env var, or set RObot.telegram.bot_token in config"
+                    .to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Resolves the bot token from multiple sources.
+    ///
+    /// Resolution order (highest to lowest priority):
+    /// 1. `RALPH_TELEGRAM_BOT_TOKEN` environment variable
+    /// 2. `RObot.telegram.bot_token` in config file (explicit project override)
+    /// 3. OS keychain (service: "ralph", user: "telegram-bot-token")
+    pub fn resolve_bot_token(&self) -> Option<String> {
+        // 1. Env var (highest priority)
+        let env_token = std::env::var("RALPH_TELEGRAM_BOT_TOKEN").ok();
+        let config_token = self
+            .telegram
+            .as_ref()
+            .and_then(|telegram| telegram.bot_token.clone());
+
+        if cfg!(test) {
+            return env_token.or(config_token);
+        }
+
+        env_token
+            // 2. Config file (explicit override)
+            .or(config_token)
+            // 3. OS keychain (best effort)
+            .or_else(|| {
+                std::panic::catch_unwind(|| {
+                    keyring::Entry::new("ralph", "telegram-bot-token")
+                        .ok()
+                        .and_then(|e| e.get_password().ok())
+                })
+                .ok()
+                .flatten()
+            })
+    }
+}
+
+/// Telegram bot configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramBotConfig {
+    /// Bot token. Optional if `RALPH_TELEGRAM_BOT_TOKEN` env var is set.
+    pub bot_token: Option<String>,
+}
+
 /// Configuration errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -840,28 +1378,42 @@ pub enum ConfigError {
     #[error("YAML parse error: {0}")]
     Yaml(#[from] serde_yaml::Error),
 
-    #[error("Ambiguous routing: trigger '{trigger}' is claimed by both '{hat1}' and '{hat2}'")]
+    #[error(
+        "Ambiguous routing: trigger '{trigger}' is claimed by both '{hat1}' and '{hat2}'.\nFix: ensure only one hat claims this trigger or delegate with a new event.\nSee: docs/reference/troubleshooting.md#ambiguous-routing"
+    )]
     AmbiguousRouting {
         trigger: String,
         hat1: String,
         hat2: String,
     },
 
-    #[error("Mutually exclusive fields: '{field1}' and '{field2}' cannot both be specified")]
+    #[error(
+        "Mutually exclusive fields: '{field1}' and '{field2}' cannot both be specified.\nFix: remove one field or split into separate configs.\nSee: docs/reference/troubleshooting.md#mutually-exclusive-fields"
+    )]
     MutuallyExclusive { field1: String, field2: String },
 
-    #[error("Custom backend requires a command - set 'cli.command' in config")]
+    #[error("Invalid completion_promise: must be non-empty and non-whitespace")]
+    InvalidCompletionPromise,
+
+    #[error(
+        "Custom backend requires a command.\nFix: set 'cli.command' in your config (or run `ralph init --backend custom`).\nSee: docs/reference/troubleshooting.md#custom-backend-command"
+    )]
     CustomBackendRequiresCommand,
 
     #[error(
-        "Reserved trigger '{trigger}' used by hat '{hat}' - task.start and task.resume are reserved for Ralph (the coordinator). Use a delegated event like 'work.start' instead."
+        "Reserved trigger '{trigger}' used by hat '{hat}' - task.start and task.resume are reserved for Ralph (the coordinator). Use a delegated event like 'work.start' instead.\nSee: docs/reference/troubleshooting.md#reserved-trigger"
     )]
     ReservedTrigger { trigger: String, hat: String },
 
     #[error(
-        "Hat '{hat}' is missing required 'description' field - add a short description of the hat's purpose"
+        "Hat '{hat}' is missing required 'description' field - add a short description of the hat's purpose.\nSee: docs/reference/troubleshooting.md#missing-hat-description"
     )]
     MissingDescription { hat: String },
+
+    #[error(
+        "RObot config error: {field} - {hint}\nSee: docs/reference/troubleshooting.md#robot-config"
+    )]
+    RobotMissingField { field: String, hint: String },
 }
 
 #[cfg(test)]
@@ -875,6 +1427,9 @@ mod tests {
         assert!(config.hats.is_empty());
         assert_eq!(config.event_loop.max_iterations, 100);
         assert!(!config.verbose);
+        assert!(!config.features.preflight.enabled);
+        assert!(!config.features.preflight.strict);
+        assert!(config.features.preflight.skip.is_empty());
     }
 
     #[test]
@@ -900,6 +1455,24 @@ hats:
 
         let hat = config.hats.get("implementer").unwrap();
         assert_eq!(hat.triggers.len(), 2);
+    }
+
+    #[test]
+    fn test_preflight_config_deserialize() {
+        let yaml = r#"
+features:
+  preflight:
+    enabled: true
+    strict: true
+    skip: ["telegram", "git"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.features.preflight.enabled);
+        assert!(config.features.preflight.strict);
+        assert_eq!(
+            config.features.preflight.skip,
+            vec!["telegram".to_string(), "git".to_string()]
+        );
     }
 
     #[test]
@@ -1186,13 +1759,15 @@ hats:
     #[test]
     fn test_core_config_defaults() {
         let config = RalphConfig::default();
-        assert_eq!(config.core.scratchpad, ".agent/scratchpad.md");
-        assert_eq!(config.core.specs_dir, "./specs/");
+        assert_eq!(config.core.scratchpad, ".ralph/agent/scratchpad.md");
+        assert_eq!(config.core.specs_dir, ".ralph/specs/");
         // Default guardrails per spec
-        assert_eq!(config.core.guardrails.len(), 3);
+        assert_eq!(config.core.guardrails.len(), 5);
         assert!(config.core.guardrails[0].contains("Fresh context"));
         assert!(config.core.guardrails[1].contains("search first"));
         assert!(config.core.guardrails[2].contains("Backpressure"));
+        assert!(config.core.guardrails[3].contains("Confidence protocol"));
+        assert!(config.core.guardrails[4].contains("Commit atomically"));
     }
 
     #[test]
@@ -1206,14 +1781,14 @@ core:
         assert_eq!(config.core.scratchpad, ".workspace/plan.md");
         assert_eq!(config.core.specs_dir, "./specifications/");
         // Guardrails should use defaults when not specified
-        assert_eq!(config.core.guardrails.len(), 3);
+        assert_eq!(config.core.guardrails.len(), 5);
     }
 
     #[test]
     fn test_core_config_custom_guardrails() {
         let yaml = r#"
 core:
-  scratchpad: ".agent/scratchpad.md"
+  scratchpad: ".ralph/agent/scratchpad.md"
   specs_dir: "./specs/"
   guardrails:
     - "Custom rule one"
@@ -1284,6 +1859,24 @@ cli:
     }
 
     #[test]
+    fn test_empty_completion_promise_rejected() {
+        let yaml = r#"
+event_loop:
+  completion_promise: "   "
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let result = config.validate();
+
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidCompletionPromise),
+            "Expected InvalidCompletionPromise error, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
     fn test_custom_backend_with_empty_command_errors() {
         // Custom backend with empty command should error
         let yaml = r#"
@@ -1319,6 +1912,26 @@ cli:
             "Should allow custom backend with command: {:?}",
             result.unwrap_err()
         );
+    }
+
+    #[test]
+    fn test_custom_backend_requires_command_message_actionable() {
+        let err = ConfigError::CustomBackendRequiresCommand;
+        let msg = err.to_string();
+        assert!(msg.contains("cli.command"));
+        assert!(msg.contains("ralph init --backend custom"));
+        assert!(msg.contains("docs/reference/troubleshooting.md#custom-backend-command"));
+    }
+
+    #[test]
+    fn test_reserved_trigger_message_actionable() {
+        let err = ConfigError::ReservedTrigger {
+            trigger: "task.start".to_string(),
+            hat: "builder".to_string(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("Reserved trigger"));
+        assert!(msg.contains("docs/reference/troubleshooting.md#reserved-trigger"));
     }
 
     #[test]
@@ -1419,11 +2032,70 @@ agent: "builder"
             HatBackend::KiroAgent {
                 backend_type,
                 agent,
+                args,
             } => {
                 assert_eq!(backend_type, "kiro");
                 assert_eq!(agent, "builder");
+                assert!(args.is_empty());
             }
             _ => panic!("Expected KiroAgent variant"),
+        }
+    }
+
+    #[test]
+    fn test_hat_backend_kiro_agent_with_args() {
+        let yaml = r#"
+type: "kiro"
+agent: "builder"
+args: ["--verbose", "--debug"]
+"#;
+        let backend: HatBackend = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(backend.to_cli_backend(), "kiro");
+        match backend {
+            HatBackend::KiroAgent {
+                backend_type,
+                agent,
+                args,
+            } => {
+                assert_eq!(backend_type, "kiro");
+                assert_eq!(agent, "builder");
+                assert_eq!(args, vec!["--verbose", "--debug"]);
+            }
+            _ => panic!("Expected KiroAgent variant"),
+        }
+    }
+
+    #[test]
+    fn test_hat_backend_named_with_args() {
+        let yaml = r#"
+type: "claude"
+args: ["--model", "claude-sonnet-4"]
+"#;
+        let backend: HatBackend = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(backend.to_cli_backend(), "claude");
+        match backend {
+            HatBackend::NamedWithArgs { backend_type, args } => {
+                assert_eq!(backend_type, "claude");
+                assert_eq!(args, vec!["--model", "claude-sonnet-4"]);
+            }
+            _ => panic!("Expected NamedWithArgs variant"),
+        }
+    }
+
+    #[test]
+    fn test_hat_backend_named_with_args_empty() {
+        // type: claude without args should still work (NamedWithArgs with empty args)
+        let yaml = r#"
+type: "gemini"
+"#;
+        let backend: HatBackend = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(backend.to_cli_backend(), "gemini");
+        match backend {
+            HatBackend::NamedWithArgs { backend_type, args } => {
+                assert_eq!(backend_type, "gemini");
+                assert!(args.is_empty());
+            }
+            _ => panic!("Expected NamedWithArgs variant"),
         }
     }
 
@@ -1533,9 +2205,11 @@ hats:
             HatBackend::KiroAgent {
                 backend_type,
                 agent,
+                args,
             } => {
                 assert_eq!(backend_type, "kiro");
                 assert_eq!(agent, "builder");
+                assert!(args.is_empty());
             }
             _ => panic!("Expected KiroAgent backend for builder"),
         }
@@ -1554,5 +2228,380 @@ hats:
             reviewer.default_publishes,
             Some("review.complete".to_string())
         );
+    }
+
+    #[test]
+    fn test_features_config_auto_merge_defaults_to_false() {
+        // Per spec: auto_merge should default to false for safety
+        // This prevents automatic merging of parallel loop branches
+        let config = RalphConfig::default();
+        assert!(
+            !config.features.auto_merge,
+            "auto_merge should default to false"
+        );
+    }
+
+    #[test]
+    fn test_features_config_auto_merge_from_yaml() {
+        // Users can opt into auto_merge via config
+        let yaml = r"
+features:
+  auto_merge: true
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(
+            config.features.auto_merge,
+            "auto_merge should be true when configured"
+        );
+    }
+
+    #[test]
+    fn test_features_config_auto_merge_false_from_yaml() {
+        // Explicit false should work too
+        let yaml = r"
+features:
+  auto_merge: false
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(
+            !config.features.auto_merge,
+            "auto_merge should be false when explicitly configured"
+        );
+    }
+
+    #[test]
+    fn test_features_config_preserves_parallel_when_adding_auto_merge() {
+        // Ensure adding auto_merge doesn't break existing parallel feature
+        let yaml = r"
+features:
+  parallel: false
+  auto_merge: true
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(!config.features.parallel, "parallel should be false");
+        assert!(config.features.auto_merge, "auto_merge should be true");
+    }
+
+    #[test]
+    fn test_skills_config_defaults_when_absent() {
+        // Configs without a skills: section should still parse (backwards compat)
+        let yaml = r"
+agent: claude
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.skills.enabled);
+        assert!(config.skills.dirs.is_empty());
+        assert!(config.skills.overrides.is_empty());
+    }
+
+    #[test]
+    fn test_skills_config_deserializes_all_fields() {
+        let yaml = r#"
+skills:
+  enabled: true
+  dirs:
+    - ".claude/skills"
+    - "/shared/skills"
+  overrides:
+    pdd:
+      enabled: false
+    memories:
+      auto_inject: true
+      hats: ["ralph"]
+      backends: ["claude"]
+      tags: ["core"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.skills.enabled);
+        assert_eq!(config.skills.dirs.len(), 2);
+        assert_eq!(
+            config.skills.dirs[0],
+            std::path::PathBuf::from(".claude/skills")
+        );
+        assert_eq!(config.skills.overrides.len(), 2);
+
+        let pdd = config.skills.overrides.get("pdd").unwrap();
+        assert_eq!(pdd.enabled, Some(false));
+
+        let memories = config.skills.overrides.get("memories").unwrap();
+        assert_eq!(memories.auto_inject, Some(true));
+        assert_eq!(memories.hats, vec!["ralph"]);
+        assert_eq!(memories.backends, vec!["claude"]);
+        assert_eq!(memories.tags, vec!["core"]);
+    }
+
+    #[test]
+    fn test_skills_config_disabled() {
+        let yaml = r"
+skills:
+  enabled: false
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(!config.skills.enabled);
+        assert!(config.skills.dirs.is_empty());
+    }
+
+    #[test]
+    fn test_skill_override_partial_fields() {
+        let yaml = r#"
+skills:
+  overrides:
+    my-skill:
+      hats: ["builder", "reviewer"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let override_ = config.skills.overrides.get("my-skill").unwrap();
+        assert_eq!(override_.enabled, None);
+        assert_eq!(override_.auto_inject, None);
+        assert_eq!(override_.hats, vec!["builder", "reviewer"]);
+        assert!(override_.backends.is_empty());
+        assert!(override_.tags.is_empty());
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // ROBOT CONFIG TESTS
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_robot_config_defaults_disabled() {
+        let config = RalphConfig::default();
+        assert!(!config.robot.enabled);
+        assert!(config.robot.timeout_seconds.is_none());
+        assert!(config.robot.telegram.is_none());
+    }
+
+    #[test]
+    fn test_robot_config_absent_parses_as_default() {
+        // Existing configs without RObot: section should still parse
+        let yaml = r"
+agent: claude
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(!config.robot.enabled);
+        assert!(config.robot.timeout_seconds.is_none());
+    }
+
+    #[test]
+    fn test_robot_config_valid_full() {
+        let yaml = r#"
+RObot:
+  enabled: true
+  timeout_seconds: 300
+  telegram:
+    bot_token: "123456:ABC-DEF"
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(config.robot.enabled);
+        assert_eq!(config.robot.timeout_seconds, Some(300));
+        let telegram = config.robot.telegram.as_ref().unwrap();
+        assert_eq!(telegram.bot_token, Some("123456:ABC-DEF".to_string()));
+
+        // Validation should pass
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_robot_config_disabled_skips_validation() {
+        // Disabled RObot config should pass validation even with missing fields
+        let yaml = r"
+RObot:
+  enabled: false
+";
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(!config.robot.enabled);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_robot_config_enabled_missing_timeout_fails() {
+        let yaml = r#"
+RObot:
+  enabled: true
+  telegram:
+    bot_token: "123456:ABC-DEF"
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let result = config.validate();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::RobotMissingField { field, .. }
+                if field == "RObot.timeout_seconds"),
+            "Expected RobotMissingField for timeout_seconds, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_robot_config_enabled_missing_timeout_and_token_fails_on_timeout_first() {
+        // Both timeout and token are missing, but timeout is checked first
+        let robot = RobotConfig {
+            enabled: true,
+            timeout_seconds: None,
+            checkin_interval_seconds: None,
+            telegram: None,
+        };
+        let result = robot.validate();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::RobotMissingField { field, .. }
+                if field == "RObot.timeout_seconds"),
+            "Expected timeout validation failure first, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_robot_config_resolve_bot_token_from_config() {
+        // Config has a token — resolve_bot_token returns it
+        // (env var behavior is tested separately via integration tests since
+        // forbid(unsafe_code) prevents env var manipulation in unit tests)
+        let config = RobotConfig {
+            enabled: true,
+            timeout_seconds: Some(300),
+            checkin_interval_seconds: None,
+            telegram: Some(TelegramBotConfig {
+                bot_token: Some("config-token".to_string()),
+            }),
+        };
+
+        // When RALPH_TELEGRAM_BOT_TOKEN is not set, config token is returned
+        // (Can't set/unset env vars in tests due to forbid(unsafe_code))
+        let resolved = config.resolve_bot_token();
+        // The result depends on whether RALPH_TELEGRAM_BOT_TOKEN is set in the
+        // test environment. We can at least assert it's Some.
+        assert!(resolved.is_some());
+    }
+
+    #[test]
+    fn test_robot_config_resolve_bot_token_none_without_config() {
+        // No config token and no telegram section
+        let config = RobotConfig {
+            enabled: true,
+            timeout_seconds: Some(300),
+            checkin_interval_seconds: None,
+            telegram: None,
+        };
+
+        // Without env var AND without config token, resolve returns None
+        // (unless RALPH_TELEGRAM_BOT_TOKEN happens to be set in test env)
+        let resolved = config.resolve_bot_token();
+        if std::env::var("RALPH_TELEGRAM_BOT_TOKEN").is_err() {
+            assert!(resolved.is_none());
+        }
+    }
+
+    #[test]
+    fn test_robot_config_validate_with_config_token() {
+        // Validation passes when bot_token is in config
+        let robot = RobotConfig {
+            enabled: true,
+            timeout_seconds: Some(300),
+            checkin_interval_seconds: None,
+            telegram: Some(TelegramBotConfig {
+                bot_token: Some("test-token".to_string()),
+            }),
+        };
+        assert!(robot.validate().is_ok());
+    }
+
+    #[test]
+    fn test_robot_config_validate_missing_telegram_section() {
+        // No telegram section at all and no env var → fails
+        // (Skip if env var happens to be set)
+        if std::env::var("RALPH_TELEGRAM_BOT_TOKEN").is_ok() {
+            return;
+        }
+
+        let robot = RobotConfig {
+            enabled: true,
+            timeout_seconds: Some(300),
+            checkin_interval_seconds: None,
+            telegram: None,
+        };
+        let result = robot.validate();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::RobotMissingField { field, .. }
+                if field == "RObot.telegram.bot_token"),
+            "Expected bot_token validation failure, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_robot_config_validate_empty_bot_token() {
+        // telegram section present but bot_token is None
+        // (Skip if env var happens to be set)
+        if std::env::var("RALPH_TELEGRAM_BOT_TOKEN").is_ok() {
+            return;
+        }
+
+        let robot = RobotConfig {
+            enabled: true,
+            timeout_seconds: Some(300),
+            checkin_interval_seconds: None,
+            telegram: Some(TelegramBotConfig { bot_token: None }),
+        };
+        let result = robot.validate();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::RobotMissingField { field, .. }
+                if field == "RObot.telegram.bot_token"),
+            "Expected bot_token validation failure, got: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_extra_instructions_merged_during_normalize() {
+        let yaml = r#"
+_fragments:
+  shared_protocol: &shared_protocol |
+    ### Shared Protocol
+    Follow this protocol.
+
+hats:
+  builder:
+    name: "Builder"
+    triggers: ["build.start"]
+    instructions: |
+      ## BUILDER MODE
+      Build things.
+    extra_instructions:
+      - *shared_protocol
+"#;
+        let mut config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let hat = config.hats.get("builder").unwrap();
+
+        // Before normalize: extra_instructions has content, instructions does not include it
+        assert_eq!(hat.extra_instructions.len(), 1);
+        assert!(!hat.instructions.contains("Shared Protocol"));
+
+        config.normalize();
+
+        let hat = config.hats.get("builder").unwrap();
+        // After normalize: extra_instructions drained, instructions includes the fragment
+        assert!(hat.extra_instructions.is_empty());
+        assert!(hat.instructions.contains("## BUILDER MODE"));
+        assert!(hat.instructions.contains("### Shared Protocol"));
+        assert!(hat.instructions.contains("Follow this protocol."));
+    }
+
+    #[test]
+    fn test_extra_instructions_empty_by_default() {
+        let yaml = r#"
+hats:
+  simple:
+    name: "Simple"
+    triggers: ["start"]
+    instructions: "Do the thing."
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let hat = config.hats.get("simple").unwrap();
+        assert!(hat.extra_instructions.is_empty());
     }
 }

@@ -22,8 +22,7 @@ pub struct InstructionBuilder {
 
 impl InstructionBuilder {
     /// Creates a new instruction builder with core configuration.
-    #[allow(unused_variables)]
-    pub fn new(completion_promise: impl Into<String>, core: CoreConfig) -> Self {
+    pub fn new(core: CoreConfig) -> Self {
         Self {
             core,
             events: HashMap::new(),
@@ -31,12 +30,7 @@ impl InstructionBuilder {
     }
 
     /// Creates a new instruction builder with event metadata for custom hats.
-    #[allow(unused_variables)]
-    pub fn with_events(
-        completion_promise: impl Into<String>,
-        core: CoreConfig,
-        events: HashMap<String, EventMetadata>,
-    ) -> Self {
+    pub fn with_events(core: CoreConfig, events: HashMap<String, EventMetadata>) -> Self {
         Self { core, events }
     }
 
@@ -73,7 +67,7 @@ impl InstructionBuilder {
                     "Analyze the blocker and decide how to unblock (simplify task, gather info, or escalate).",
                 ),
                 "build.task" => Some(
-                    "Implement the assigned task. Follow existing patterns. Run backpressure (tests/checks). Commit when done.",
+                    "Implement the assigned task. Follow existing patterns. Run backpressure (tests/lint/typecheck/audit/coverage/specs; mutation testing when configured). Commit atomically when tests pass.",
                 ),
                 "review.request" => Some(
                     "Review the recent changes for correctness, tests, patterns, errors, and security.",
@@ -123,7 +117,7 @@ impl InstructionBuilder {
         if !hat.publishes.is_empty() {
             let topics: Vec<&str> = hat.publishes.iter().map(|t| t.as_str()).collect();
             behaviors.push(format!(
-                "**IMPORTANT:** Every iteration MUST publish one of: `{}` or the loop will terminate.",
+                "You MUST publish one of: `{}` every iteration or the loop will terminate.",
                 topics.join("`, `")
             ));
         }
@@ -165,32 +159,40 @@ impl InstructionBuilder {
             (
                 format!("You publish to: {}", topics_list),
                 format!(
-                    "\n\n**You MUST publish one of these events:** {}\nFailure to publish will terminate the loop.",
+                    "\n\nYou MUST publish one of these events: {}\nYou MUST NOT end the iteration without publishing because this will terminate the loop.",
                     topics_backticked
                 ),
             )
         };
 
         format!(
-            r"You are {name}. Fresh context each iteration.
+            r"You are {name}. You have fresh context each iteration.
 
 ### 0. ORIENTATION
-Study the incoming event context.
-Don't assume work isn't done—verify first.
+You MUST study the incoming event context.
+You MUST NOT assume work isn't done — verify first.
 
 ### 1. EXECUTE
 {role_instructions}
-Only 1 subagent for build/tests.
+You MUST NOT use more than 1 subagent for build/tests.
 
-### 2. REPORT
-Publish result event with evidence.
+### 2. VERIFY
+You MUST run tests and verify implementation before reporting done.
+You MUST NOT report completion without evidence (test output, build success).
+You MUST NOT close tasks unless ALL conditions are met:
+- Implementation is actually complete (not partially done)
+- Tests pass (run them and verify output)
+- Build succeeds (if applicable)
+
+### 3. REPORT
+You MUST publish a result event with evidence.
 {publish_topics}{must_publish}
 
 ### GUARDRAILS
 {guardrails}
 
 ---
-INCOMING:
+You MUST handle these events:
 {events}",
             name = hat.name,
             role_instructions = role_instructions,
@@ -206,40 +208,47 @@ INCOMING:
 mod tests {
     use super::*;
 
-    fn default_builder(promise: &str) -> InstructionBuilder {
-        InstructionBuilder::new(promise, CoreConfig::default())
+    fn default_builder() -> InstructionBuilder {
+        InstructionBuilder::new(CoreConfig::default())
     }
 
     #[test]
-    fn test_custom_hat_with_ghuntley_patterns() {
-        let builder = default_builder("DONE");
+    fn test_custom_hat_with_rfc2119_patterns() {
+        let builder = default_builder();
         let hat = Hat::new("reviewer", "Code Reviewer")
             .with_instructions("Review PRs for quality and correctness.");
 
         let instructions = builder.build_custom_hat(&hat, "PR #123 ready for review");
 
-        // Custom role with ghuntley style identity
+        // Custom role with RFC2119 style identity
         assert!(instructions.contains("Code Reviewer"));
-        assert!(instructions.contains("Fresh context each iteration"));
+        assert!(instructions.contains("You have fresh context each iteration"));
 
-        // Numbered orientation phase
+        // Numbered orientation phase with RFC2119
         assert!(instructions.contains("### 0. ORIENTATION"));
-        assert!(instructions.contains("Study the incoming event context"));
-        assert!(instructions.contains("Don't assume work isn't done"));
+        assert!(instructions.contains("You MUST study the incoming event context"));
+        assert!(instructions.contains("You MUST NOT assume work isn't done"));
 
-        // Numbered execute phase
+        // Numbered execute phase with RFC2119
         assert!(instructions.contains("### 1. EXECUTE"));
         assert!(instructions.contains("Review PRs for quality"));
-        assert!(instructions.contains("Only 1 subagent for build/tests"));
+        assert!(instructions.contains("You MUST NOT use more than 1 subagent for build/tests"));
 
-        // Report phase
-        assert!(instructions.contains("### 2. REPORT"));
+        // Verify phase with RFC2119 (task completion verification)
+        assert!(instructions.contains("### 2. VERIFY"));
+        assert!(instructions.contains("You MUST run tests and verify implementation"));
+        assert!(instructions.contains("You MUST NOT close tasks unless"));
+
+        // Report phase with RFC2119
+        assert!(instructions.contains("### 3. REPORT"));
+        assert!(instructions.contains("You MUST publish a result event"));
 
         // Guardrails section with high numbers
         assert!(instructions.contains("### GUARDRAILS"));
         assert!(instructions.contains("999."));
 
-        // Event context is included
+        // Event context is included with RFC2119 directive
+        assert!(instructions.contains("You MUST handle these events"));
         assert!(instructions.contains("PR #123 ready for review"));
     }
 
@@ -249,8 +258,9 @@ mod tests {
             scratchpad: ".workspace/plan.md".to_string(),
             specs_dir: "./specifications/".to_string(),
             guardrails: vec!["Custom rule one".to_string(), "Custom rule two".to_string()],
+            workspace_root: std::path::PathBuf::from("."),
         };
-        let builder = InstructionBuilder::new("DONE", custom_core);
+        let builder = InstructionBuilder::new(custom_core);
 
         let hat = Hat::new("worker", "Worker").with_instructions("Do the work.");
         let instructions = builder.build_custom_hat(&hat, "context");
@@ -264,7 +274,7 @@ mod tests {
     fn test_must_publish_injected_for_explicit_instructions() {
         use ralph_proto::Topic;
 
-        let builder = default_builder("DONE");
+        let builder = default_builder();
         let hat = Hat::new("reviewer", "Code Reviewer")
             .with_instructions("Review PRs for quality and correctness.")
             .with_publishes(vec![
@@ -274,28 +284,30 @@ mod tests {
 
         let instructions = builder.build_custom_hat(&hat, "PR #123 ready");
 
-        // Must-publish rule should be injected even with explicit instructions
+        // Must-publish rule should be injected even with explicit instructions (RFC2119)
         assert!(
             instructions.contains("You MUST publish one of these events"),
             "Must-publish rule should be injected for custom hats with publishes"
         );
         assert!(instructions.contains("`review.approved`"));
         assert!(instructions.contains("`review.changes_requested`"));
-        assert!(instructions.contains("Failure to publish will terminate the loop"));
+        assert!(instructions.contains("You MUST NOT end the iteration without publishing"));
     }
 
     #[test]
     fn test_must_publish_not_injected_when_no_publishes() {
-        let builder = default_builder("DONE");
+        let builder = default_builder();
         let hat = Hat::new("observer", "Silent Observer")
             .with_instructions("Observe and log, but do not emit events.");
 
         let instructions = builder.build_custom_hat(&hat, "Observe this");
 
         // No must-publish rule when hat has no publishes
+        // Note: The prompt says "You MUST publish a result event" in the REPORT section,
+        // but the specific "You MUST publish one of these events:" list should not appear
         assert!(
-            !instructions.contains("You MUST publish"),
-            "Must-publish rule should NOT be injected when hat has no publishes"
+            !instructions.contains("You MUST publish one of these events"),
+            "Specific must-publish list should NOT be injected when hat has no publishes"
         );
     }
 
@@ -303,7 +315,7 @@ mod tests {
     fn test_derived_behaviors_when_no_explicit_instructions() {
         use ralph_proto::Topic;
 
-        let builder = default_builder("DONE");
+        let builder = default_builder();
         let hat = Hat::new("builder", "Builder")
             .subscribe("build.task")
             .with_publishes(vec![Topic::new("build.done"), Topic::new("build.blocked")]);

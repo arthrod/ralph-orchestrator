@@ -10,14 +10,18 @@ use std::path::Path;
 /// Errors that can occur during initialization.
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
-    #[error("ralph.yml already exists. Use --force to overwrite.")]
+    #[error(
+        "ralph.yml already exists. Use --force to overwrite.\nSee: docs/reference/troubleshooting.md#config-file-exists"
+    )]
     FileExists,
 
-    #[error("Unknown preset '{0}'. Available presets: {1}")]
+    #[error(
+        "Unknown preset '{0}'. Available presets: {1}\nSee: docs/reference/troubleshooting.md#unknown-preset"
+    )]
     UnknownPreset(String, String),
 
     #[error(
-        "Unknown backend '{0}'. Valid backends: claude, kiro, gemini, codex, amp, copilot, opencode, custom"
+        "Unknown backend '{0}'. Valid backends: claude, kiro, gemini, codex, amp, copilot, opencode, pi, custom.\nSee: docs/reference/troubleshooting.md#unknown-backend"
     )]
     UnknownBackend(String),
 
@@ -30,7 +34,7 @@ pub enum InitError {
 
 /// Valid backend names.
 const VALID_BACKENDS: &[&str] = &[
-    "claude", "kiro", "gemini", "codex", "amp", "copilot", "opencode", "custom",
+    "claude", "kiro", "gemini", "codex", "amp", "copilot", "opencode", "pi", "custom",
 ];
 
 /// Generates the minimal config template for a given backend.
@@ -54,8 +58,8 @@ event_loop:
 # ─────────────────────────────────────────────────────────────────────────────
 
 # core:
-#   scratchpad: ".agent/scratchpad.md"
-#   specs_dir: "./specs/"
+#   scratchpad: ".ralph/agent/scratchpad.md"
+#   specs_dir: ".ralph/specs/"
 
 # Custom hats for multi-agent workflows:
 # hats:
@@ -202,6 +206,8 @@ pub fn format_preset_list() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::CwdGuard;
+    use tempfile::TempDir;
 
     #[test]
     fn test_generate_template_claude() {
@@ -235,9 +241,24 @@ mod tests {
     fn test_format_preset_list() {
         let output = format_preset_list();
         assert!(output.contains("Available presets:"));
-        assert!(output.contains("tdd-red-green"));
+        assert!(output.contains("feature"));
+        assert!(output.contains("code-assist"));
         assert!(output.contains("debug"));
         assert!(output.contains("Usage:"));
+    }
+
+    #[test]
+    fn test_init_from_preset_code_assist_writes_config() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let _cwd = CwdGuard::set(temp_dir.path());
+
+        init_from_preset("code-assist", None, false).expect("init_from_preset succeeds");
+
+        let content = fs::read_to_string("ralph.yml").expect("read ralph.yml");
+        assert!(
+            content.contains("build.start") && content.contains("LOOP_COMPLETE"),
+            "expected event loop configuration in generated config"
+        );
     }
 
     #[test]
@@ -246,6 +267,22 @@ mod tests {
         // but we can test the validation logic
         let result = init_from_backend("invalid-backend", false);
         assert!(matches!(result, Err(InitError::UnknownBackend(_))));
+    }
+
+    #[test]
+    fn test_unknown_backend_message_actionable() {
+        let err = InitError::UnknownBackend("invalid".to_string());
+        let msg = err.to_string();
+        assert!(msg.contains("Valid backends"));
+        assert!(msg.contains("docs/reference/troubleshooting.md#unknown-backend"));
+    }
+
+    #[test]
+    fn test_file_exists_message_actionable() {
+        let err = InitError::FileExists;
+        let msg = err.to_string();
+        assert!(msg.contains("--force"));
+        assert!(msg.contains("docs/reference/troubleshooting.md#config-file-exists"));
     }
 
     #[test]

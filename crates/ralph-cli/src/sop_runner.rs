@@ -1,6 +1,6 @@
 //! SOP Runner - executes bundled SOPs in interactive backend sessions.
 //!
-//! This module provides functionality for the `ralph plan` and `ralph task` commands,
+//! This module provides functionality for the `ralph plan` and `ralph code-task` commands,
 //! which are thin wrappers that bypass Ralph's event loop entirely. They:
 //! 1. Resolve which backend to use (flag → config → auto-detect)
 //! 2. Build a prompt with the SOP content wrapped in XML tags
@@ -8,7 +8,7 @@
 
 use ralph_adapters::{CliBackend, CustomBackendError, NoBackendError, detect_backend_default};
 use ralph_core::RalphConfig;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use thiserror::Error;
 
@@ -62,6 +62,8 @@ pub struct SopRunConfig {
     pub backend_override: Option<String>,
     /// Path to config file (for backend resolution fallback).
     pub config_path: Option<PathBuf>,
+    /// Custom backend command and arguments (from CLI args).
+    pub custom_args: Option<Vec<String>>,
 }
 
 /// Errors that can occur when running an SOP.
@@ -85,7 +87,7 @@ impl From<CustomBackendError> for SopRunError {
 
 /// Runs an SOP in an interactive backend session.
 ///
-/// This is the main entry point for `ralph plan` and `ralph task` commands.
+/// This is the main entry point for `ralph plan` and `ralph code-task` commands.
 /// It resolves the backend, builds the prompt, and spawns an interactive session.
 pub fn run_sop(config: SopRunConfig) -> Result<(), SopRunError> {
     // 1. Resolve backend
@@ -98,7 +100,48 @@ pub fn run_sop(config: SopRunConfig) -> Result<(), SopRunError> {
     let prompt = build_prompt(config.sop, config.user_input.as_deref());
 
     // 3. Get interactive backend configuration
-    let cli_backend = CliBackend::for_interactive_prompt(&backend_name)?;
+    let cli_backend = if backend_name == "custom" {
+        if let Some(args) = &config.custom_args {
+            // Ad-hoc custom backend from CLI args
+            if args.is_empty() {
+                return Err(SopRunError::UnknownBackend(
+                    "custom (no command specified in args)".to_string(),
+                ));
+            }
+            let command = args[0].clone();
+            let cli_args = args[1..].to_vec();
+
+            CliBackend {
+                command,
+                args: cli_args,
+                prompt_mode: ralph_adapters::PromptMode::Arg,
+                prompt_flag: None, // Prompt appended as last arg by default
+                output_format: ralph_adapters::OutputFormat::Text,
+            }
+        } else {
+            // For custom backend from config, we need to load the configuration to get the command/args
+            let config_path = config
+                .config_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new("ralph.yml"));
+
+            if config_path.exists() {
+                let ralph_config = RalphConfig::from_file(config_path).map_err(|e| {
+                    SopRunError::SpawnError(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        e.to_string(),
+                    ))
+                })?;
+                CliBackend::custom(&ralph_config.cli)?
+            } else {
+                return Err(SopRunError::UnknownBackend(
+                    "custom (configuration file not found and no CLI args provided)".to_string(),
+                ));
+            }
+        }
+    } else {
+        CliBackend::for_interactive_prompt(&backend_name)?
+    };
 
     // 4. Spawn the interactive session
     spawn_interactive(&cli_backend, &prompt)?;
@@ -138,7 +181,8 @@ fn resolve_backend(
 /// Validates a backend name.
 fn validate_backend_name(name: &str) -> Result<(), SopRunError> {
     match name {
-        "claude" | "kiro" | "gemini" | "codex" | "amp" | "copilot" | "opencode" => Ok(()),
+        "claude" | "kiro" | "gemini" | "codex" | "amp" | "copilot" | "opencode" | "pi"
+        | "custom" => Ok(()),
         _ => Err(SopRunError::UnknownBackend(name.to_string())),
     }
 }
@@ -188,6 +232,7 @@ fn spawn_interactive(backend: &CliBackend, prompt: &str) -> Result<(), SopRunErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::CwdGuard;
 
     #[test]
     fn test_sop_content_pdd() {
@@ -252,6 +297,7 @@ mod tests {
         assert!(validate_backend_name("amp").is_ok());
         assert!(validate_backend_name("copilot").is_ok());
         assert!(validate_backend_name("opencode").is_ok());
+        assert!(validate_backend_name("custom").is_ok());
     }
 
     #[test]
@@ -264,5 +310,73 @@ mod tests {
         } else {
             panic!("Expected UnknownBackend error");
         }
+    }
+
+    #[test]
+    fn test_resolve_backend_from_flag() {
+        let backend = resolve_backend(Some("claude"), None).expect("backend");
+        assert_eq!(backend, "claude");
+    }
+
+    #[test]
+    fn test_resolve_backend_invalid_flag() {
+        let err = resolve_backend(Some("unknown"), None).expect_err("invalid backend");
+        if let SopRunError::UnknownBackend(name) = err {
+            assert_eq!(name, "unknown");
+        } else {
+            panic!("expected UnknownBackend");
+        }
+    }
+
+    #[test]
+    fn test_resolve_backend_from_config_file() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let config_path = temp_dir.path().join("ralph.yml");
+        std::fs::write(&config_path, "cli:\n  backend: gemini\n").expect("write config");
+
+        let backend = resolve_backend(None, Some(&config_path)).expect("backend");
+        assert_eq!(backend, "gemini");
+    }
+
+    #[test]
+    fn test_run_sop_custom_args_missing_errors() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let _cwd = CwdGuard::set(temp_dir.path());
+
+        let config = SopRunConfig {
+            sop: Sop::Pdd,
+            user_input: None,
+            backend_override: Some("custom".to_string()),
+            config_path: None,
+            custom_args: None,
+        };
+
+        let err = run_sop(config).expect_err("expected error");
+        if let SopRunError::UnknownBackend(msg) = err {
+            assert!(msg.contains("configuration file not found"));
+        } else {
+            panic!("expected UnknownBackend");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_sop_custom_args_executes() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let _cwd = CwdGuard::set(temp_dir.path());
+
+        let config = SopRunConfig {
+            sop: Sop::Pdd,
+            user_input: Some("Build a REST API".to_string()),
+            backend_override: Some("custom".to_string()),
+            config_path: None,
+            custom_args: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "exit 0".to_string(),
+            ]),
+        };
+
+        run_sop(config).expect("run sop");
     }
 }

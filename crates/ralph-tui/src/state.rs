@@ -5,6 +5,62 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 // ============================================================================
+// TaskSummary - Summary of a single task for TUI display
+// ============================================================================
+
+/// Summary of a task for TUI display.
+/// Contains only the fields needed for rendering.
+#[derive(Debug, Clone, Default)]
+pub struct TaskSummary {
+    /// Task identifier (e.g., "task-1737372000-a1b2").
+    pub id: String,
+    /// Task title/description.
+    pub title: String,
+    /// Task status (e.g., "open", "closed", "blocked").
+    pub status: String,
+}
+
+impl TaskSummary {
+    /// Creates a new task summary.
+    pub fn new(id: impl Into<String>, title: impl Into<String>, status: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            status: status.into(),
+        }
+    }
+}
+
+// ============================================================================
+// TaskCounts - Aggregate task statistics for TUI display
+// ============================================================================
+
+/// Aggregate task statistics for TUI display.
+#[derive(Debug, Clone, Default)]
+pub struct TaskCounts {
+    /// Total number of tasks.
+    pub total: usize,
+    /// Number of open tasks.
+    pub open: usize,
+    /// Number of closed tasks.
+    pub closed: usize,
+    /// Number of ready (unblocked) tasks.
+    pub ready: usize,
+}
+
+impl TaskCounts {
+    /// Creates new task counts.
+    pub fn new(total: usize, open: usize, closed: usize, ready: usize) -> Self {
+        Self {
+            total,
+            open,
+            closed,
+            ready,
+        }
+    }
+}
+
+// ============================================================================
 // SearchState - Search functionality for TUI content
 // ============================================================================
 
@@ -41,6 +97,8 @@ impl SearchState {
 pub struct TuiState {
     /// Which hat will process next event (ID + display name).
     pub pending_hat: Option<(HatId, String)>,
+    /// Backend expected for the next iteration (used when metadata is missing).
+    pub pending_backend: Option<String>,
     /// Current iteration number (0-indexed, display as +1).
     pub iteration: u32,
     /// Previous iteration number (for detecting changes).
@@ -88,16 +146,35 @@ pub struct TuiState {
     // ========================================================================
     /// Search state for finding and navigating matches in iteration content.
     pub search_state: SearchState,
+
+    // ========================================================================
+    // Completion State
+    // ========================================================================
+    /// Whether the loop has completed (received loop.terminate event).
+    pub loop_completed: bool,
+    /// Frozen elapsed time when loop completed (timer stops at this value).
+    pub final_iteration_elapsed: Option<Duration>,
+    /// Frozen total elapsed time when loop completed (footer timer stops).
+    pub final_loop_elapsed: Option<Duration>,
+
+    // ========================================================================
+    // Task Tracking State
+    // ========================================================================
+    /// Aggregate task counts for display in TUI widgets.
+    pub task_counts: TaskCounts,
+    /// Currently active task (if any) for display in TUI widgets.
+    pub active_task: Option<TaskSummary>,
 }
 
 impl TuiState {
-    /// Creates empty state.
+    /// Creates empty state. Timer starts immediately at creation.
     pub fn new() -> Self {
         Self {
             pending_hat: None,
+            pending_backend: None,
             iteration: 0,
             prev_iteration: 0,
-            loop_started: None,
+            loop_started: Some(Instant::now()),
             iteration_started: None,
             last_event: None,
             last_event_at: None,
@@ -115,16 +192,25 @@ impl TuiState {
             new_iteration_alert: None,
             // Search state
             search_state: SearchState::new(),
+            // Completion state
+            loop_completed: false,
+            final_iteration_elapsed: None,
+            final_loop_elapsed: None,
+            // Task tracking state
+            task_counts: TaskCounts::default(),
+            active_task: None,
         }
     }
 
     /// Creates state with a custom hat map for dynamic topic-to-hat resolution.
+    /// Timer starts immediately at creation.
     pub fn with_hat_map(hat_map: HashMap<String, (HatId, String)>) -> Self {
         Self {
             pending_hat: None,
+            pending_backend: None,
             iteration: 0,
             prev_iteration: 0,
-            loop_started: None,
+            loop_started: Some(Instant::now()),
             iteration_started: None,
             last_event: None,
             last_event_at: None,
@@ -142,6 +228,13 @@ impl TuiState {
             new_iteration_alert: None,
             // Search state
             search_state: SearchState::new(),
+            // Completion state
+            loop_completed: false,
+            final_iteration_elapsed: None,
+            final_loop_elapsed: None,
+            // Task tracking state
+            task_counts: TaskCounts::default(),
+            active_task: None,
         }
     }
 
@@ -153,46 +246,83 @@ impl TuiState {
         self.last_event = Some(topic.to_string());
         self.last_event_at = Some(now);
 
-        // First, check if we have a custom hat mapping for this topic
-        if let Some((hat_id, hat_display)) = self.hat_map.get(topic) {
-            self.pending_hat = Some((hat_id.clone(), hat_display.clone()));
+        let custom_hat = self.hat_map.get(topic).cloned();
+        if let Some((hat_id, hat_display)) = custom_hat.clone() {
+            self.pending_hat = Some((hat_id, hat_display));
             // Handle iteration timing for custom hats
             if topic.starts_with("build.") {
                 self.iteration_started = Some(now);
             }
-            return;
         }
 
         // Fall back to hardcoded mappings for backward compatibility
         match topic {
             "task.start" => {
-                // Save hat_map before resetting
+                // Save state we want to preserve across reset
                 let saved_hat_map = std::mem::take(&mut self.hat_map);
+                let saved_loop_started = self.loop_started; // Preserve timer from TUI init
+                let saved_max_iterations = self.max_iterations;
+                // Preserve iteration buffers so TUI history survives across task restarts
+                let saved_iterations = std::mem::take(&mut self.iterations);
+                let saved_current_view = self.current_view;
+                let saved_following_latest = self.following_latest;
+                let saved_new_iteration_alert = self.new_iteration_alert.take();
+                let saved_pending_backend = self.pending_backend.clone();
                 *self = Self::new();
                 self.hat_map = saved_hat_map;
-                self.loop_started = Some(now);
-                self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                self.loop_started = saved_loop_started; // Keep original timer
+                self.max_iterations = saved_max_iterations;
+                self.iterations = saved_iterations;
+                self.current_view = saved_current_view;
+                self.following_latest = saved_following_latest;
+                self.new_iteration_alert = saved_new_iteration_alert;
+                self.pending_backend = saved_pending_backend;
+                if let Some((hat_id, hat_display)) = custom_hat.clone() {
+                    self.pending_hat = Some((hat_id, hat_display));
+                } else {
+                    self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                }
                 self.last_event = Some(topic.to_string());
                 self.last_event_at = Some(now);
             }
             "task.resume" => {
-                self.loop_started = Some(now);
-                self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                // Don't reset timer on resume - keep counting from TUI init
+                if custom_hat.is_none() {
+                    self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                }
             }
             "build.task" => {
-                self.pending_hat = Some((HatId::new("builder"), "🔨Builder".to_string()));
+                if custom_hat.is_none() {
+                    self.pending_hat = Some((HatId::new("builder"), "🔨Builder".to_string()));
+                }
+                // Resume the loop timer if a new iteration starts after a freeze.
+                self.final_loop_elapsed = None;
                 self.iteration_started = Some(now);
             }
             "build.done" => {
-                self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                if custom_hat.is_none() {
+                    self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                }
                 self.prev_iteration = self.iteration;
                 self.iteration += 1;
+                self.finish_latest_iteration();
+                self.freeze_loop_elapsed();
             }
             "build.blocked" => {
-                self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                if custom_hat.is_none() {
+                    self.pending_hat = Some((HatId::new("planner"), "📋Planner".to_string()));
+                }
+                self.finish_latest_iteration();
+                self.freeze_loop_elapsed();
             }
             "loop.terminate" => {
                 self.pending_hat = None;
+                self.loop_completed = true;
+                // Freeze the iteration timer at its current value
+                self.final_iteration_elapsed = self.iteration_started.map(|start| start.elapsed());
+                // Freeze the total loop timer for the footer display
+                self.freeze_loop_elapsed();
+                self.finish_latest_iteration();
             }
             _ => {
                 // Unknown topic - don't change pending_hat
@@ -209,11 +339,25 @@ impl TuiState {
 
     /// Time since loop started.
     pub fn get_loop_elapsed(&self) -> Option<Duration> {
+        if let Some(final_elapsed) = self.final_loop_elapsed {
+            return Some(final_elapsed);
+        }
         self.loop_started.map(|start| start.elapsed())
     }
 
-    /// Time since iteration started.
+    /// Time since iteration started, or frozen value if loop completed.
     pub fn get_iteration_elapsed(&self) -> Option<Duration> {
+        if let Some(buffer) = self.current_iteration() {
+            if let Some(elapsed) = buffer.elapsed {
+                return Some(elapsed);
+            }
+            if let Some(started_at) = buffer.started_at {
+                return Some(started_at.elapsed());
+            }
+        }
+        if let Some(final_elapsed) = self.final_iteration_elapsed {
+            return Some(final_elapsed);
+        }
         self.iteration_started.map(|start| start.elapsed())
     }
 
@@ -229,6 +373,47 @@ impl TuiState {
     }
 
     // ========================================================================
+    // Task Tracking Methods
+    // ========================================================================
+
+    /// Returns a reference to the current task counts.
+    pub fn get_task_counts(&self) -> &TaskCounts {
+        &self.task_counts
+    }
+
+    /// Returns a reference to the active task, if any.
+    pub fn get_active_task(&self) -> Option<&TaskSummary> {
+        self.active_task.as_ref()
+    }
+
+    /// Updates the task counts.
+    pub fn set_task_counts(&mut self, counts: TaskCounts) {
+        self.task_counts = counts;
+    }
+
+    /// Sets the active task.
+    pub fn set_active_task(&mut self, task: Option<TaskSummary>) {
+        self.active_task = task;
+    }
+
+    /// Returns true if there are any open tasks.
+    pub fn has_open_tasks(&self) -> bool {
+        self.task_counts.open > 0
+    }
+
+    /// Returns a formatted string for task progress display (e.g., "3/5 tasks").
+    pub fn get_task_progress_display(&self) -> String {
+        if self.task_counts.total == 0 {
+            "No tasks".to_string()
+        } else {
+            format!(
+                "{}/{} tasks",
+                self.task_counts.closed, self.task_counts.total
+            )
+        }
+    }
+
+    // ========================================================================
     // Iteration Management Methods
     // ========================================================================
 
@@ -236,8 +421,30 @@ impl TuiState {
     /// If following_latest is true, current_view is updated to the new iteration.
     /// If not following, sets the new_iteration_alert to notify the user.
     pub fn start_new_iteration(&mut self) {
+        self.start_new_iteration_with_metadata(None, None);
+    }
+
+    /// Starts a new iteration with optional metadata for hat and backend display.
+    pub fn start_new_iteration_with_metadata(
+        &mut self,
+        hat_display: Option<String>,
+        backend: Option<String>,
+    ) {
+        let hat_display = hat_display.or_else(|| {
+            self.pending_hat
+                .as_ref()
+                .map(|(_, display)| display.clone())
+        });
+        let backend = backend.or_else(|| self.pending_backend.clone());
         let number = (self.iterations.len() + 1) as u32;
-        self.iterations.push(IterationBuffer::new(number));
+        let mut buffer = IterationBuffer::new(number);
+        buffer.hat_display = hat_display;
+        buffer.backend = backend;
+        buffer.started_at = Some(Instant::now());
+        if buffer.backend.is_some() {
+            self.pending_backend = buffer.backend.clone();
+        }
+        self.iterations.push(buffer);
 
         // Auto-follow if enabled
         if self.following_latest {
@@ -246,6 +453,39 @@ impl TuiState {
             // Alert user about new iteration when reviewing history
             self.new_iteration_alert = Some(number as usize);
         }
+    }
+
+    /// Finalizes the latest iteration's elapsed time if it isn't already set.
+    pub fn finish_latest_iteration(&mut self) {
+        let Some(buffer) = self.iterations.last_mut() else {
+            return;
+        };
+        if buffer.elapsed.is_some() {
+            return;
+        }
+        if let Some(started_at) = buffer.started_at {
+            buffer.elapsed = Some(started_at.elapsed());
+        }
+    }
+
+    /// Freeze total loop elapsed time for the footer if it is still ticking.
+    fn freeze_loop_elapsed(&mut self) {
+        if self.final_loop_elapsed.is_some() {
+            return;
+        }
+        self.final_loop_elapsed = self.loop_started.map(|start| start.elapsed());
+    }
+
+    /// Returns the hat display for the currently viewed iteration, if available.
+    pub fn current_iteration_hat_display(&self) -> Option<&str> {
+        self.current_iteration()
+            .and_then(|buffer| buffer.hat_display.as_deref())
+    }
+
+    /// Returns the backend display for the currently viewed iteration, if available.
+    pub fn current_iteration_backend(&self) -> Option<&str> {
+        self.current_iteration()
+            .and_then(|buffer| buffer.backend.as_deref())
     }
 
     /// Returns a reference to the currently viewed iteration buffer.
@@ -268,6 +508,18 @@ impl TuiState {
         self.iterations
             .get(self.current_view)
             .map(|buffer| buffer.lines_handle())
+    }
+
+    /// Returns a shared handle to the latest iteration's lines buffer.
+    ///
+    /// This should be used when writing output from the currently executing
+    /// iteration, regardless of which iteration the user is viewing.
+    /// This prevents output from being written to the wrong iteration when
+    /// the user is reviewing an older iteration.
+    pub fn latest_iteration_lines_handle(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<Vec<Line<'static>>>>> {
+        self.iterations.last().map(|buffer| buffer.lines_handle())
     }
 
     /// Navigates to the next iteration (if not at the last one).
@@ -432,6 +684,18 @@ pub struct IterationBuffer {
     pub lines: Arc<Mutex<Vec<Line<'static>>>>,
     /// Scroll position within this buffer
     pub scroll_offset: usize,
+    /// Whether to auto-scroll to bottom as new content arrives.
+    /// Starts true, becomes false when user scrolls up, restored when user
+    /// scrolls to bottom (G key) or manually scrolls down to reach bottom.
+    pub following_bottom: bool,
+    /// Hat display name (emoji + name) for this iteration.
+    pub hat_display: Option<String>,
+    /// Backend used for this iteration (e.g., "claude", "kiro").
+    pub backend: Option<String>,
+    /// When this iteration started (for elapsed time calculation).
+    pub started_at: Option<Instant>,
+    /// Frozen elapsed duration for this iteration (set when completed).
+    pub elapsed: Option<Duration>,
 }
 
 impl IterationBuffer {
@@ -441,6 +705,11 @@ impl IterationBuffer {
             number,
             lines: Arc::new(Mutex::new(Vec::new())),
             scroll_offset: 0,
+            following_bottom: true, // Start following bottom for auto-scroll
+            hat_display: None,
+            backend: None,
+            started_at: None,
+            elapsed: None,
         }
     }
 
@@ -480,26 +749,37 @@ impl IterationBuffer {
     }
 
     /// Scrolls up by one line.
+    /// Disables auto-scroll since user is moving away from bottom.
     pub fn scroll_up(&mut self) {
         self.scroll_offset = self.scroll_offset.saturating_sub(1);
+        self.following_bottom = false;
     }
 
     /// Scrolls down by one line, respecting the viewport bounds.
+    /// Re-enables auto-scroll if user reaches the bottom.
     pub fn scroll_down(&mut self, viewport_height: usize) {
         let max_scroll = self.max_scroll_offset(viewport_height);
         if self.scroll_offset < max_scroll {
             self.scroll_offset += 1;
         }
+        // Re-enable following if user scrolled to or past the bottom
+        if self.scroll_offset >= max_scroll {
+            self.following_bottom = true;
+        }
     }
 
     /// Scrolls to the top of the buffer.
+    /// Disables auto-scroll since user is moving away from bottom.
     pub fn scroll_top(&mut self) {
         self.scroll_offset = 0;
+        self.following_bottom = false;
     }
 
     /// Scrolls to the bottom of the buffer.
+    /// Re-enables auto-scroll since user explicitly went to bottom.
     pub fn scroll_bottom(&mut self, viewport_height: usize) {
         self.scroll_offset = self.max_scroll_offset(viewport_height);
+        self.following_bottom = true;
     }
 
     /// Calculates the maximum scroll offset for the given viewport height.
@@ -695,6 +975,144 @@ mod tests {
             buffer.scroll_down(5);
             assert_eq!(buffer.scroll_offset, 0);
         }
+
+        // =====================================================================
+        // Auto-scroll (following_bottom) Tests
+        // =====================================================================
+
+        #[test]
+        fn following_bottom_is_true_initially() {
+            let buffer = IterationBuffer::new(1);
+            assert!(
+                buffer.following_bottom,
+                "New buffer should start with following_bottom = true"
+            );
+        }
+
+        #[test]
+        fn scroll_up_disables_following_bottom() {
+            let mut buffer = IterationBuffer::new(1);
+            for _ in 0..10 {
+                buffer.append_line(Line::from("line"));
+            }
+            buffer.scroll_offset = 5;
+            assert!(buffer.following_bottom);
+
+            buffer.scroll_up();
+
+            assert!(
+                !buffer.following_bottom,
+                "scroll_up should disable following_bottom"
+            );
+        }
+
+        #[test]
+        fn scroll_top_disables_following_bottom() {
+            let mut buffer = IterationBuffer::new(1);
+            for _ in 0..10 {
+                buffer.append_line(Line::from("line"));
+            }
+            assert!(buffer.following_bottom);
+
+            buffer.scroll_top();
+
+            assert!(
+                !buffer.following_bottom,
+                "scroll_top should disable following_bottom"
+            );
+        }
+
+        #[test]
+        fn scroll_bottom_enables_following_bottom() {
+            let mut buffer = IterationBuffer::new(1);
+            for _ in 0..10 {
+                buffer.append_line(Line::from("line"));
+            }
+            buffer.following_bottom = false;
+
+            buffer.scroll_bottom(5);
+
+            assert!(
+                buffer.following_bottom,
+                "scroll_bottom should enable following_bottom"
+            );
+        }
+
+        #[test]
+        fn scroll_down_to_bottom_enables_following_bottom() {
+            let mut buffer = IterationBuffer::new(1);
+            for _ in 0..10 {
+                buffer.append_line(Line::from("line"));
+            }
+            buffer.scroll_offset = 4; // One away from max (5 with viewport 5)
+            buffer.following_bottom = false;
+
+            buffer.scroll_down(5); // Now at max (5)
+
+            assert!(
+                buffer.following_bottom,
+                "scroll_down to bottom should enable following_bottom"
+            );
+        }
+
+        #[test]
+        fn scroll_down_not_at_bottom_keeps_following_false() {
+            let mut buffer = IterationBuffer::new(1);
+            for _ in 0..10 {
+                buffer.append_line(Line::from("line"));
+            }
+            buffer.scroll_offset = 0;
+            buffer.following_bottom = false;
+
+            buffer.scroll_down(5); // Now at 1, max is 5
+
+            assert!(
+                !buffer.following_bottom,
+                "scroll_down not reaching bottom should keep following_bottom false"
+            );
+        }
+
+        #[test]
+        fn autoscroll_scenario_content_grows_past_viewport() {
+            // This tests the core bug fix: content growing from small to large
+            let mut buffer = IterationBuffer::new(1);
+
+            // Start with small content that fits in viewport
+            for _ in 0..5 {
+                buffer.append_line(Line::from("line"));
+            }
+
+            // Simulate initial state: following_bottom = true, scroll_offset = 0
+            let viewport = 20;
+            assert!(buffer.following_bottom);
+            assert_eq!(buffer.scroll_offset, 0);
+
+            // Simulate auto-scroll logic: if following_bottom, scroll to bottom
+            if buffer.following_bottom {
+                let max_scroll = buffer.line_count().saturating_sub(viewport);
+                buffer.scroll_offset = max_scroll;
+            }
+            assert_eq!(buffer.scroll_offset, 0); // max_scroll is 0 when content < viewport
+
+            // Content grows past viewport size
+            for _ in 0..25 {
+                buffer.append_line(Line::from("more content"));
+            }
+            // Now we have 30 lines, viewport is 20, max_scroll = 10
+
+            // The bug was: scroll_offset = 0, but old logic checked if 0 >= 10-1 (false)
+            // With following_bottom flag, we just check the flag:
+            if buffer.following_bottom {
+                let max_scroll = buffer.line_count().saturating_sub(viewport);
+                buffer.scroll_offset = max_scroll;
+            }
+
+            // Now scroll_offset should be at the bottom
+            assert_eq!(
+                buffer.scroll_offset, 10,
+                "Auto-scroll should move to bottom when content grows past viewport"
+            );
+        }
     }
 
     // ========================================================================
@@ -805,6 +1223,151 @@ mod tests {
             state.get_pending_hat_display(),
             "📋Planner",
             "Unknown topics should not clear pending_hat"
+        );
+    }
+
+    #[test]
+    fn task_start_preserves_iterations_across_reset() {
+        // Regression test: task.start used to do *self = Self::new() which wiped
+        // iteration buffers, causing the header to show "iter 1/0" and losing all
+        // previous iteration output.
+        let mut state = TuiState::new();
+
+        // Create 3 iterations with content
+        state.start_new_iteration();
+        state.start_new_iteration();
+        state.start_new_iteration();
+        assert_eq!(state.total_iterations(), 3);
+        assert_eq!(state.current_view, 2); // following latest
+
+        // Navigate back to review history
+        state.navigate_prev();
+        assert_eq!(state.current_view, 1);
+        assert!(!state.following_latest);
+
+        // When task.start fires (e.g., new task planning session)
+        let event = Event::new("task.start", "New task");
+        state.update(&event);
+
+        // Then iterations are preserved
+        assert_eq!(
+            state.total_iterations(),
+            3,
+            "task.start should not wipe iteration buffers"
+        );
+        assert_eq!(
+            state.current_view, 1,
+            "task.start should preserve current_view position"
+        );
+        assert!(
+            !state.following_latest,
+            "task.start should preserve following_latest state"
+        );
+    }
+
+    #[test]
+    fn loop_terminate_freezes_iteration_timer() {
+        // Given a running iteration with elapsed time
+        let mut state = TuiState::new();
+        let start_event = Event::new("build.task", "");
+        state.update(&start_event);
+
+        // Verify timer is running
+        assert!(state.iteration_started.is_some());
+        let elapsed_before = state.get_iteration_elapsed().unwrap();
+        assert!(elapsed_before.as_nanos() > 0);
+
+        // When loop.terminate is received
+        let terminate_event = Event::new("loop.terminate", "");
+        state.update(&terminate_event);
+
+        // Then the timer is frozen
+        assert!(state.loop_completed);
+        assert!(state.final_iteration_elapsed.is_some());
+
+        // The elapsed time should be frozen (not increasing)
+        let frozen_elapsed = state.get_iteration_elapsed().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let elapsed_after_sleep = state.get_iteration_elapsed().unwrap();
+
+        assert_eq!(
+            frozen_elapsed, elapsed_after_sleep,
+            "Timer should be frozen after loop.terminate"
+        );
+    }
+
+    #[test]
+    fn loop_terminate_freezes_total_timer() {
+        let mut state = TuiState::new();
+        state.loop_started = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(90))
+                .unwrap(),
+        );
+
+        let before = state.get_loop_elapsed().unwrap();
+        assert!(before.as_secs() >= 90);
+
+        let terminate_event = Event::new("loop.terminate", "");
+        state.update(&terminate_event);
+
+        let frozen = state.get_loop_elapsed().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let after = state.get_loop_elapsed().unwrap();
+
+        assert_eq!(
+            frozen, after,
+            "Loop elapsed time should be frozen after termination"
+        );
+    }
+
+    #[test]
+    fn build_done_freezes_total_timer() {
+        let mut state = TuiState::new();
+        state.loop_started = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(42))
+                .unwrap(),
+        );
+
+        let before = state.get_loop_elapsed().unwrap();
+        assert!(before.as_secs() >= 42);
+
+        let done_event = Event::new("build.done", "");
+        state.update(&done_event);
+
+        let frozen = state.get_loop_elapsed().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let after = state.get_loop_elapsed().unwrap();
+
+        assert_eq!(
+            frozen, after,
+            "Loop elapsed time should be frozen after build.done"
+        );
+    }
+
+    #[test]
+    fn build_blocked_freezes_total_timer() {
+        let mut state = TuiState::new();
+        state.loop_started = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(7))
+                .unwrap(),
+        );
+
+        let before = state.get_loop_elapsed().unwrap();
+        assert!(before.as_secs() >= 7);
+
+        let blocked_event = Event::new("build.blocked", "");
+        state.update(&blocked_event);
+
+        let frozen = state.get_loop_elapsed().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let after = state.get_loop_elapsed().unwrap();
+
+        assert_eq!(
+            frozen, after,
+            "Loop elapsed time should be frozen after build.blocked"
         );
     }
 
@@ -1401,6 +1964,99 @@ mod tests {
             let buffer = state.current_iteration().unwrap();
             // Match at line 30, scroll should be adjusted
             assert!(buffer.scroll_offset <= 30, "scroll should show line 30");
+        }
+
+        #[test]
+        fn latest_iteration_lines_handle_returns_newest_iteration() {
+            // Given a user viewing iteration 1 while iteration 3 is executing
+            let mut state = TuiState::new();
+            state.start_new_iteration(); // iteration 1
+            state.start_new_iteration(); // iteration 2
+            state.start_new_iteration(); // iteration 3
+
+            // User navigates back to iteration 1
+            state.current_view = 0;
+            state.following_latest = false;
+
+            // When getting line handles
+            let current_handle = state.current_iteration_lines_handle();
+            let latest_handle = state.latest_iteration_lines_handle();
+
+            // Then current_iteration_lines_handle returns iteration 1's buffer
+            assert!(current_handle.is_some());
+            // And latest_iteration_lines_handle returns iteration 3's buffer
+            assert!(latest_handle.is_some());
+
+            // Write to latest and verify it doesn't affect current view
+            {
+                let latest = latest_handle.unwrap();
+                latest
+                    .lock()
+                    .unwrap()
+                    .push(Line::from("output from iteration 3"));
+            }
+
+            // Current view (iteration 1) should be empty
+            let current = state.current_iteration().unwrap();
+            assert_eq!(
+                current.lines.lock().unwrap().len(),
+                0,
+                "iteration 1 should have no lines"
+            );
+
+            // Latest (iteration 3) should have the output
+            let latest_buffer = state.iterations.last().unwrap();
+            assert_eq!(
+                latest_buffer.lines.lock().unwrap().len(),
+                1,
+                "iteration 3 should have the output"
+            );
+        }
+
+        #[test]
+        fn output_goes_to_correct_iteration_when_user_reviewing_history() {
+            // This reproduces the bug: user is on page 3 of 6, but active agent writes to page 3
+            let mut state = TuiState::new();
+
+            // Create 6 iterations
+            for _ in 0..6 {
+                state.start_new_iteration();
+            }
+
+            // User navigates to iteration 3 (index 2)
+            state.current_view = 2;
+            state.following_latest = false;
+
+            // New iteration starts (iteration 7)
+            state.start_new_iteration();
+
+            // Get handle for writing output - MUST use latest, not current
+            let lines_handle = state.latest_iteration_lines_handle();
+
+            // Write output
+            {
+                let handle = lines_handle.unwrap();
+                handle
+                    .lock()
+                    .unwrap()
+                    .push(Line::from("iteration 7 output"));
+            }
+
+            // Verify: iteration 3 (what user is viewing) should be unaffected
+            let iteration_3 = &state.iterations[2];
+            assert_eq!(
+                iteration_3.lines.lock().unwrap().len(),
+                0,
+                "iteration 3 (being viewed) should have no output"
+            );
+
+            // Verify: iteration 7 (latest) should have the output
+            let iteration_7 = state.iterations.last().unwrap();
+            assert_eq!(
+                iteration_7.lines.lock().unwrap().len(),
+                1,
+                "iteration 7 (latest) should have the output"
+            );
         }
     }
 }

@@ -7,14 +7,17 @@ members = [
     "crates/ralph-tui",
     "crates/ralph-cli",
     "crates/ralph-bench",
+    "crates/ralph-e2e",
+    "crates/ralph-telegram",
 ]
 exclude = [
     ".eval-sandbox",  # Evaluation sandbox - should never be in workspace
+    ".e2e-tests",     # E2E test workspaces are ephemeral
 ]
 
 [workspace.package]
 edition = "2024"
-version = "2.1.0"
+version = "2.4.4"
 license = "MIT"
 repository = "https://github.com/mikeyobrien/ralph-orchestrator"
 homepage = "https://github.com/mikeyobrien/ralph-orchestrator"
@@ -55,7 +58,6 @@ unnecessary_wraps = "allow"
 type_complexity = "allow"
 ignored_unit_patterns = "allow"
 semicolon_if_nothing_returned = "allow"
-match_on_vec_items = "allow"
 map_unwrap_or = "allow"
 redundant_else = "allow"
 too_many_arguments = "allow"
@@ -91,9 +93,15 @@ clap = { version = "4", features = ["derive"] }
 # Regex for text processing
 regex = "1"
 
+# HTTP client for remote presets
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
 # Error handling
 thiserror = "2"
 anyhow = "1"
+
+# OS keychain for secure credential storage
+keyring = { version = "3", features = ["apple-native", "linux-native"] }
 
 # Logging/tracing
 tracing = "0.1"
@@ -108,20 +116,34 @@ tempfile = "3"
 # Terminal markdown rendering
 termimad = "0.31"
 
+# Terminal colors
+colored = "3"
+
+# Progress indicators
+indicatif = "0.17"
+
+# Open URLs in default browser
+open = "5"
+
 # PTY support
 portable-pty = "0.9"
-nix = { version = "0.29", features = ["signal", "term"] }
+nix = { version = "0.29", features = ["signal", "term", "fs"] }
 vt100 = "0.15"
 scopeguard = "1"
 strip-ansi-escapes = "0.2"
 
 # Internal crates (version required for crates.io publishing)
-ralph-proto = { version = "2.1.0", path = "crates/ralph-proto" }
-ralph-core = { version = "2.1.0", path = "crates/ralph-core" }
-ralph-adapters = { version = "2.1.0", path = "crates/ralph-adapters" }
-ralph-tui = { version = "2.1.0", path = "crates/ralph-tui" }
-ralph-cli = { version = "2.1.0", path = "crates/ralph-cli" }
-ralph-bench = { version = "2.1.0", path = "crates/ralph-bench" }
+ralph-proto = { version = "2.4.4", path = "crates/ralph-proto" }
+ralph-core = { version = "2.4.4", path = "crates/ralph-core", features = ["recording"] }
+ralph-adapters = { version = "2.4.4", path = "crates/ralph-adapters" }
+ralph-tui = { version = "2.4.4", path = "crates/ralph-tui" }
+ralph-cli = { version = "2.4.4", path = "crates/ralph-cli" }
+ralph-bench = { version = "2.4.4", path = "crates/ralph-bench" }
+ralph-e2e = { version = "2.4.4", path = "crates/ralph-e2e" }
+ralph-telegram = { version = "2.4.4", path = "crates/ralph-telegram" }
+
+# Telegram bot framework
+teloxide = { version = "0.13", default-features = false, features = ["macros", "rustls", "ctrlc_handler"] }
 
 # Config for 'dist'
 [workspace.metadata.dist]

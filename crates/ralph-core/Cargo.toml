@@ -5,6 +5,9 @@ version.workspace = true
 license.workspace = true
 description = "Core orchestration loop, configuration, and state management for Ralph Orchestrator"
 
+[features]
+recording = []
+
 [lints]
 workspace = true
 
@@ -19,8 +22,20 @@ serde_yaml.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
+regex.workspace = true
+keyring.workspace = true
+reqwest.workspace = true
+
+# For Unix file locking (flock)
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[bench]]
+name = "performance"
+harness = false

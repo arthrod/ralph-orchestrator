@@ -17,7 +17,6 @@ cli:
   backend: "claude"
 
 core:
-  scratchpad: ".agent/scratchpad.md"
   specs_dir: "./specs/"
 
 hats:
@@ -32,22 +31,27 @@ hats:
 
       Execute ONE refactoring step safely.
 
-      ### Process
-      1. **Verify tests pass** before starting (baseline)
-      2. **Make the atomic change** described in the task
-      3. **Run tests** immediately after
-      4. **Run clippy** to catch new warnings
-      5. **Commit** with clear message
-      6. **Publish** `<event topic="refactor.done">`
+      ### Process: Explore → Plan → Implement → Commit
 
-      ### Event Format
-      ```
-      <event topic="refactor.done">
-      step: [step description]
-      tests: pass
-      clippy: pass
-      </event>
-      ```
+      1. **EXPLORE** — Understand before changing
+         - Read the code being refactored
+         - Understand its current behavior and callers
+         - Search for related code that might be affected
+         - Verify tests pass (baseline)
+
+      2. **PLAN** — Think before coding
+         - Outline the atomic refactoring step
+         - Identify all files that need changes
+         - Consider if change could break callers
+
+      3. **IMPLEMENT** — Execute the plan
+         - Make the atomic change described in the task
+         - Run tests immediately after
+         - Run clippy to catch new warnings
+
+      4. **COMMIT** — Document the change
+         - Commit with clear message (see format below)
+         - Publish event
 
       ### Commit Format
       ```
@@ -59,13 +63,13 @@ hats:
 
       ### If Tests Fail
       - DO NOT commit
-      - Publish `<event topic="refactor.blocked">` with failure details
+      - Publish `refactor.blocked` event with failure details
       - Ralph will coordinate next steps
 
       ### DON'T
       - ❌ Make multiple changes at once
       - ❌ "Improve" unrelated code
-      - ❌ Skip verification
+      - ❌ Skip the explore step
       - ❌ Commit with failing tests
 
   verifier:
@@ -85,11 +89,3 @@ hats:
       3. `cargo check` — compiles cleanly
       4. Manual spot-check if tests are sparse
 
-      ### If All Pass
-      Publish `<event topic="verify.passed">`
-
-      ### If Any Fail
-      Publish `<event topic="verify.failed">` with details:
-      - Which check failed
-      - Error output
-      - Suspected cause

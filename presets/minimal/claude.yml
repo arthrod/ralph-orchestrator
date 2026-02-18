@@ -15,12 +15,12 @@ cli:
 
 # Core behaviors (always injected into prompts)
 core:
-  scratchpad: ".agent/scratchpad.md"
   specs_dir: "./specs/"
   guardrails:
-    - "Fresh context each iteration - scratchpad is memory"
+    - "Fresh context each iteration - save learnings to memories for next time"
     - "Don't assume 'not implemented' - search first"
-    - "Backpressure is law - tests/typecheck/lint must pass"
+    - "Verification is mandatory - tests/typecheck/lint/audit must pass"
+    - "Confidence protocol: score decisions 0-100. >80 proceed autonomously; 50-80 proceed + document in .ralph/agent/decisions.md; <50 choose safe default + document."
 
 # Default hats: planner and builder
 # These are registered automatically if no custom hats are defined.

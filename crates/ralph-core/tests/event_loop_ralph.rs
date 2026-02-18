@@ -6,12 +6,12 @@ use tempfile::TempDir;
 
 #[test]
 fn test_orphaned_event_falls_to_ralph() {
-    // Setup: Create a temp directory with .agent/events.jsonl
+    // Setup: Create a temp directory with .ralph/events.jsonl
     let temp_dir = TempDir::new().unwrap();
-    let agent_dir = temp_dir.path().join(".agent");
-    fs::create_dir_all(&agent_dir).unwrap();
+    let ralph_dir = temp_dir.path().join(".ralph");
+    fs::create_dir_all(&ralph_dir).unwrap();
 
-    let events_file = agent_dir.join("events.jsonl");
+    let events_file = ralph_dir.join("events.jsonl");
 
     // Write an orphaned event (no hat subscribes to "orphan.event")
     fs::write(
@@ -24,7 +24,7 @@ fn test_orphaned_event_falls_to_ralph() {
     // Create EventLoop with empty hat registry (no hats configured)
     let yaml = r#"
 core:
-  scratchpad: ".agent/scratchpad.md"
+  scratchpad: ".ralph/agent/scratchpad.md"
   specs_dir: "./specs"
   guardrails:
     - "Fresh context each iteration"
@@ -56,7 +56,7 @@ event_loop:
 fn test_ralph_completion_only_from_ralph() {
     let yaml = r#"
 core:
-  scratchpad: ".agent/scratchpad.md"
+  scratchpad: ".ralph/agent/scratchpad.md"
   specs_dir: "./specs"
 event_loop:
   completion_promise: "LOOP_COMPLETE"
@@ -66,18 +66,18 @@ event_loop:
     let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
     let event_loop = EventLoop::new(config);
 
-    // Test: Ralph output with LOOP_COMPLETE should trigger completion
-    let ralph_output = "All tasks complete.\n\nLOOP_COMPLETE";
+    // Test: Ralph output with completion event should trigger completion
+    let ralph_output = r#"<event topic="LOOP_COMPLETE">All tasks complete.</event>"#;
     assert!(
         event_loop.check_ralph_completion(ralph_output),
         "Ralph should be able to trigger completion"
     );
 
-    // Test: Any output with LOOP_COMPLETE should be detected
+    // Test: Plain text completion token should NOT trigger completion
     let output_with_promise = "Some work done\nLOOP_COMPLETE\nMore text";
     assert!(
-        event_loop.check_ralph_completion(output_with_promise),
-        "LOOP_COMPLETE should be detected anywhere in output"
+        !event_loop.check_ralph_completion(output_with_promise),
+        "Completion requires emitted event, not plain text"
     );
 
     // Test: Output without LOOP_COMPLETE should not trigger
@@ -90,15 +90,20 @@ event_loop:
 
 #[test]
 fn test_ralph_prompt_includes_ghuntley_style() {
+    // Test legacy scratchpad mode (memories and tasks disabled)
     let yaml = r#"
 core:
-  scratchpad: ".agent/scratchpad.md"
+  scratchpad: ".ralph/agent/scratchpad.md"
   specs_dir: "./specs"
   guardrails:
     - "Fresh context each iteration"
     - "Backpressure is law"
 event_loop:
   completion_promise: "LOOP_COMPLETE"
+memories:
+  enabled: false
+tasks:
+  enabled: false
 "#;
 
     let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
@@ -106,14 +111,14 @@ event_loop:
 
     let prompt = event_loop.build_ralph_prompt("Test context");
 
-    // Verify prompt includes ghuntley-style structure
+    // Verify prompt includes RFC2119-style structure
     assert!(
-        prompt.contains("I'm Ralph"),
-        "Prompt should identify Ralph with ghuntley style"
+        prompt.contains("You are Ralph"),
+        "Prompt should identify Ralph with RFC2119 style"
     );
     assert!(
-        prompt.contains("Fresh context each iteration"),
-        "Prompt should include ghuntley identity"
+        prompt.contains("You have fresh context each iteration"),
+        "Prompt should include RFC2119 identity"
     );
     assert!(
         prompt.contains("### 0a. ORIENTATION"),
@@ -133,7 +138,7 @@ event_loop:
     );
     assert!(
         prompt.contains("LOOP_COMPLETE"),
-        "Prompt should include completion promise"
+        "Prompt should include completion event"
     );
 }
 
@@ -141,7 +146,7 @@ event_loop:
 fn test_ralph_prompt_solo_mode_structure() {
     let yaml = r#"
 core:
-  scratchpad: ".agent/scratchpad.md"
+  scratchpad: ".ralph/agent/scratchpad.md"
   specs_dir: "./specs"
 event_loop:
   completion_promise: "LOOP_COMPLETE"
@@ -168,7 +173,7 @@ event_loop:
 fn test_ralph_prompt_multi_hat_mode_structure() {
     let yaml = r#"
 core:
-  scratchpad: ".agent/scratchpad.md"
+  scratchpad: ".ralph/agent/scratchpad.md"
   specs_dir: "./specs"
 hats:
   planner:
@@ -205,13 +210,152 @@ event_loop:
     );
 }
 
+// =============================================================================
+// Task Completion Verification Backpressure Tests
+// =============================================================================
+
+#[test]
+fn test_solo_mode_memories_task_verification_requirements() {
+    // Test that solo mode with memories/tasks enabled includes:
+    // - SCRATCHPAD section (always present)
+    // - TASKS section (added when memories enabled)
+    // - VERIFY & COMMIT workflow step
+    let yaml = r#"
+core:
+  scratchpad: ".ralph/agent/scratchpad.md"
+  specs_dir: "./specs"
+event_loop:
+  completion_promise: "LOOP_COMPLETE"
+memories:
+  enabled: true
+tasks:
+  enabled: true
+"#;
+
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let event_loop = EventLoop::new(config);
+
+    let prompt = event_loop.build_ralph_prompt("");
+
+    // SCRATCHPAD section should always be present
+    assert!(
+        prompt.contains("### 0b. SCRATCHPAD"),
+        "Prompt should include SCRATCHPAD section"
+    );
+
+    // Tasks section is now injected via the skills pipeline, not in core_prompt
+    // The DONE section still requires task verification before completion
+    assert!(
+        !prompt.contains("### 0c. TASKS"),
+        "Tasks section should NOT be in core_prompt — injected via skills pipeline"
+    );
+
+    // Task CLI commands are referenced in workflow and DONE sections
+    assert!(
+        prompt.contains("ralph tools task"),
+        "Prompt should reference task CLI in workflow/done sections"
+    );
+
+    // VERIFY & COMMIT step in workflow
+    assert!(
+        prompt.contains("### 4. VERIFY & COMMIT"),
+        "Workflow should have VERIFY & COMMIT step"
+    );
+    assert!(
+        prompt.contains("AFTER commit"),
+        "Workflow should emphasize closing only after commit"
+    );
+}
+
+#[test]
+fn test_multihat_mode_has_workflow_section() {
+    // Test that multi-hat mode has the proper workflow with DELEGATE step
+    // (Individual hat instructions are tested in unit tests since those modules are private)
+    let yaml = r#"
+core:
+  scratchpad: ".ralph/agent/scratchpad.md"
+  specs_dir: "./specs"
+event_loop:
+  completion_promise: "LOOP_COMPLETE"
+hats:
+  builder:
+    name: "Builder"
+    description: "Implements code changes"
+    triggers: ["build.task"]
+    publishes: ["build.done", "build.blocked"]
+"#;
+
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let event_loop = EventLoop::new(config);
+
+    let prompt = event_loop.build_ralph_prompt("");
+
+    // Multi-hat mode should have DELEGATE step (not IMPLEMENT)
+    assert!(
+        prompt.contains("### 2. DELEGATE"),
+        "Multi-hat mode should have DELEGATE step"
+    );
+    assert!(
+        !prompt.contains("### 3. IMPLEMENT"),
+        "Multi-hat mode should NOT have IMPLEMENT step (Ralph delegates, doesn't implement)"
+    );
+
+    // HATS section should be present
+    assert!(
+        prompt.contains("## HATS"),
+        "Multi-hat mode should have HATS section"
+    );
+    assert!(
+        prompt.contains("Builder"),
+        "Multi-hat mode should list the Builder hat"
+    );
+}
+
+#[test]
+fn test_scratchpad_mode_no_task_verification() {
+    // Test that legacy scratchpad mode does NOT have the detailed task verification
+    // (it uses different task tracking via [ ] / [x] markers)
+    let yaml = r#"
+core:
+  scratchpad: ".ralph/agent/scratchpad.md"
+  specs_dir: "./specs"
+event_loop:
+  completion_promise: "LOOP_COMPLETE"
+memories:
+  enabled: false
+tasks:
+  enabled: false
+"#;
+
+    let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+    let event_loop = EventLoop::new(config);
+
+    let prompt = event_loop.build_ralph_prompt("");
+
+    // Scratchpad mode should NOT have the CRITICAL task closure section
+    assert!(
+        !prompt.contains("CRITICAL: Task Closure Requirements"),
+        "Scratchpad mode should not have detailed task closure requirements"
+    );
+
+    // But it should have the standard COMMIT step with scratchpad markers
+    assert!(
+        prompt.contains("### 4. COMMIT"),
+        "Scratchpad mode should have COMMIT step"
+    );
+    assert!(
+        prompt.contains("mark the task `[x]`"),
+        "Scratchpad mode should use markdown task markers"
+    );
+}
+
 #[test]
 fn test_reads_actual_events_jsonl_with_object_payloads() {
     // This test verifies the fix for "invalid type: map, expected a string" errors
     // when reading events.jsonl containing object payloads from `ralph emit --json`
     use ralph_core::EventHistory;
 
-    let history = EventHistory::new(".agent/events.jsonl");
+    let history = EventHistory::new(".ralph/events.jsonl");
     if !history.exists() {
         // Skip if no events file (CI environment)
         return;
@@ -225,7 +369,7 @@ fn test_reads_actual_events_jsonl_with_object_payloads() {
 
     // Verify all records were parsed (no silently dropped records)
     println!(
-        "\n✓ Successfully parsed {} records from .agent/events.jsonl:\n",
+        "\n✓ Successfully parsed {} records from .ralph/events.jsonl:\n",
         records.len()
     );
     for (i, record) in records.iter().enumerate() {

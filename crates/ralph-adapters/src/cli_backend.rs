@@ -16,6 +16,8 @@ pub enum OutputFormat {
     Text,
     /// Newline-delimited JSON stream (Claude with --output-format stream-json)
     StreamJson,
+    /// Newline-delimited JSON stream (Pi with --mode json)
+    PiStreamJson,
 }
 
 /// Error when creating a custom backend without a command.
@@ -60,17 +62,25 @@ impl CliBackend {
     /// # Errors
     /// Returns `CustomBackendError` if backend is "custom" but no command is specified.
     pub fn from_config(config: &CliConfig) -> Result<Self, CustomBackendError> {
-        match config.backend.as_str() {
-            "claude" => Ok(Self::claude()),
-            "kiro" => Ok(Self::kiro()),
-            "gemini" => Ok(Self::gemini()),
-            "codex" => Ok(Self::codex()),
-            "amp" => Ok(Self::amp()),
-            "copilot" => Ok(Self::copilot()),
-            "opencode" => Ok(Self::opencode()),
-            "custom" => Self::custom(config),
-            _ => Ok(Self::claude()), // Default to claude
+        let mut backend = match config.backend.as_str() {
+            "claude" => Self::claude(),
+            "kiro" => Self::kiro(),
+            "gemini" => Self::gemini(),
+            "codex" => Self::codex(),
+            "amp" => Self::amp(),
+            "copilot" => Self::copilot(),
+            "opencode" => Self::opencode(),
+            "pi" => Self::pi(),
+            "custom" => return Self::custom(config),
+            _ => Self::claude(), // Default to claude
+        };
+
+        // Honor command override for named backends (e.g., custom binary path)
+        if let Some(ref cmd) = config.command {
+            backend.command = cmd.clone();
         }
+
+        Ok(backend)
     }
 
     /// Creates the Claude backend.
@@ -89,6 +99,7 @@ impl CliBackend {
                 "--verbose".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet".to_string(),
             ],
             prompt_mode: PromptMode::Arg,
             prompt_flag: Some("-p".to_string()),
@@ -103,10 +114,15 @@ impl CliBackend {
     ///
     /// Note: This is NOT for TUI mode - Ralph's TUI uses the standard `claude()`
     /// backend. This is for cases where Claude's interactive mode is needed.
+    /// Uses `=` syntax for `--disallowedTools` to prevent variadic consumption
+    /// of the positional prompt argument.
     pub fn claude_interactive() -> Self {
         Self {
             command: "claude".to_string(),
-            args: vec!["--dangerously-skip-permissions".to_string()],
+            args: vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet".to_string(),
+            ],
             prompt_mode: PromptMode::Arg,
             prompt_flag: None,
             output_format: OutputFormat::Text,
@@ -130,11 +146,11 @@ impl CliBackend {
         }
     }
 
-    /// Creates the Kiro backend with a specific agent.
+    /// Creates the Kiro backend with a specific agent and optional extra args.
     ///
     /// Uses kiro-cli with --agent flag to select a specific agent.
-    pub fn kiro_with_agent(agent: String) -> Self {
-        Self {
+    pub fn kiro_with_agent(agent: String, extra_args: &[String]) -> Self {
+        let mut backend = Self {
             command: "kiro-cli".to_string(),
             args: vec![
                 "chat".to_string(),
@@ -146,7 +162,25 @@ impl CliBackend {
             prompt_mode: PromptMode::Arg,
             prompt_flag: None,
             output_format: OutputFormat::Text,
+        };
+        backend.args.extend(extra_args.iter().cloned());
+        backend
+    }
+
+    /// Creates a backend from a named backend with additional args.
+    ///
+    /// # Errors
+    /// Returns error if the backend name is invalid.
+    pub fn from_name_with_args(
+        name: &str,
+        extra_args: &[String],
+    ) -> Result<Self, CustomBackendError> {
+        let mut backend = Self::from_name(name)?;
+        backend.args.extend(extra_args.iter().cloned());
+        if backend.command == "codex" {
+            Self::reconcile_codex_args(&mut backend.args);
         }
+        Ok(backend)
     }
 
     /// Creates a backend from a named backend string.
@@ -162,6 +196,7 @@ impl CliBackend {
             "amp" => Ok(Self::amp()),
             "copilot" => Ok(Self::copilot()),
             "opencode" => Ok(Self::opencode()),
+            "pi" => Ok(Self::pi()),
             _ => Err(CustomBackendError),
         }
     }
@@ -173,7 +208,12 @@ impl CliBackend {
     pub fn from_hat_backend(hat_backend: &HatBackend) -> Result<Self, CustomBackendError> {
         match hat_backend {
             HatBackend::Named(name) => Self::from_name(name),
-            HatBackend::KiroAgent { agent, .. } => Ok(Self::kiro_with_agent(agent.clone())),
+            HatBackend::NamedWithArgs { backend_type, args } => {
+                Self::from_name_with_args(backend_type, args)
+            }
+            HatBackend::KiroAgent { agent, args, .. } => {
+                Ok(Self::kiro_with_agent(agent.clone(), args))
+            }
             HatBackend::Custom { command, args } => Ok(Self {
                 command: command.clone(),
                 args: args.clone(),
@@ -199,7 +239,7 @@ impl CliBackend {
     pub fn codex() -> Self {
         Self {
             command: "codex".to_string(),
-            args: vec!["exec".to_string(), "--full-auto".to_string()],
+            args: vec!["exec".to_string(), "--yolo".to_string()],
             prompt_mode: PromptMode::Arg,
             prompt_flag: None, // Positional argument
             output_format: OutputFormat::Text,
@@ -273,6 +313,7 @@ impl CliBackend {
             "amp" => Ok(Self::amp_interactive()),
             "copilot" => Ok(Self::copilot_interactive()),
             "opencode" => Ok(Self::opencode_interactive()),
+            "pi" => Ok(Self::pi_interactive()),
             _ => Err(CustomBackendError),
         }
     }
@@ -383,17 +424,52 @@ impl CliBackend {
         }
     }
 
-    /// OpenCode in interactive mode.
+    /// OpenCode in interactive TUI mode.
     ///
-    /// Uses OpenCode CLI with `run` subcommand. The prompt is passed as a
-    /// positional argument:
+    /// Runs OpenCode TUI with an initial prompt via `--prompt` flag:
     /// ```bash
-    /// opencode run "prompt text here"
+    /// opencode --prompt "prompt text here"
     /// ```
+    ///
+    /// Unlike `opencode()` which uses `opencode run` (headless mode),
+    /// this launches the interactive TUI and injects the prompt.
     pub fn opencode_interactive() -> Self {
         Self {
             command: "opencode".to_string(),
-            args: vec!["run".to_string()],
+            args: vec![],
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: Some("--prompt".to_string()),
+            output_format: OutputFormat::Text,
+        }
+    }
+
+    /// Creates the Pi backend for headless execution.
+    ///
+    /// Uses `-p` for print mode with `--mode json` for NDJSON streaming output.
+    /// Emits `PiStreamJson` output format for structured event parsing.
+    pub fn pi() -> Self {
+        Self {
+            command: "pi".to_string(),
+            args: vec![
+                "-p".to_string(),
+                "--mode".to_string(),
+                "json".to_string(),
+                "--no-session".to_string(),
+            ],
+            prompt_mode: PromptMode::Arg,
+            prompt_flag: None, // Positional argument
+            output_format: OutputFormat::PiStreamJson,
+        }
+    }
+
+    /// Creates the Pi backend for interactive mode with initial prompt.
+    ///
+    /// Runs pi TUI without `-p` or `--mode json`, passing the prompt as a
+    /// positional argument. Used by `ralph plan` for interactive sessions.
+    pub fn pi_interactive() -> Self {
+        Self {
+            command: "pi".to_string(),
+            args: vec!["--no-session".to_string()],
             prompt_mode: PromptMode::Arg,
             prompt_flag: None, // Positional argument
             output_format: OutputFormat::Text,
@@ -509,6 +585,44 @@ impl CliBackend {
             _ => args, // claude, gemini, opencode unchanged
         }
     }
+
+    fn reconcile_codex_args(args: &mut Vec<String>) {
+        let had_dangerous_bypass = args
+            .iter()
+            .any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox");
+        if had_dangerous_bypass {
+            args.retain(|arg| arg != "--dangerously-bypass-approvals-and-sandbox");
+            if !args.iter().any(|arg| arg == "--yolo") {
+                if let Some(pos) = args.iter().position(|arg| arg == "exec") {
+                    args.insert(pos + 1, "--yolo".to_string());
+                } else {
+                    args.push("--yolo".to_string());
+                }
+            }
+        }
+
+        if args.iter().any(|arg| arg == "--yolo") {
+            args.retain(|arg| arg != "--full-auto");
+            // Collapse duplicate --yolo entries to a single flag.
+            let mut seen_yolo = false;
+            args.retain(|arg| {
+                if arg == "--yolo" {
+                    if seen_yolo {
+                        return false;
+                    }
+                    seen_yolo = true;
+                }
+                true
+            });
+            if !seen_yolo {
+                if let Some(pos) = args.iter().position(|arg| arg == "exec") {
+                    args.insert(pos + 1, "--yolo".to_string());
+                } else {
+                    args.push("--yolo".to_string());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -528,6 +642,7 @@ mod tests {
                 "--verbose",
                 "--output-format",
                 "stream-json",
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
                 "-p",
                 "test prompt"
             ]
@@ -542,9 +657,17 @@ mod tests {
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
 
         assert_eq!(cmd, "claude");
-        // Should have --dangerously-skip-permissions and prompt as positional arg
+        // Should have --dangerously-skip-permissions, --disallowedTools=..., and prompt as positional arg
         // No -p flag, no --output-format, no --verbose
-        assert_eq!(args, vec!["--dangerously-skip-permissions", "test prompt"]);
+        // Uses = syntax to prevent variadic consumption of the prompt
+        assert_eq!(
+            args,
+            vec![
+                "--dangerously-skip-permissions",
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
+                "test prompt"
+            ]
+        );
         assert!(stdin.is_none()); // Uses positional arg, not stdin
         assert_eq!(backend.output_format, OutputFormat::Text);
         assert_eq!(backend.prompt_flag, None);
@@ -610,7 +733,7 @@ mod tests {
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
 
         assert_eq!(cmd, "codex");
-        assert_eq!(args, vec!["exec", "--full-auto", "test prompt"]);
+        assert_eq!(args, vec!["exec", "--yolo", "test prompt"]);
         assert!(stdin.is_none());
     }
 
@@ -665,6 +788,21 @@ mod tests {
     }
 
     #[test]
+    fn test_from_config_command_override() {
+        let config = CliConfig {
+            backend: "claude".to_string(),
+            command: Some("my-custom-claude".to_string()),
+            prompt_mode: "arg".to_string(),
+            ..Default::default()
+        };
+        let backend = CliBackend::from_config(&config).unwrap();
+
+        assert_eq!(backend.command, "my-custom-claude");
+        assert_eq!(backend.prompt_flag, Some("-p".to_string()));
+        assert_eq!(backend.output_format, OutputFormat::StreamJson);
+    }
+
+    #[test]
     fn test_kiro_interactive_mode_omits_no_interactive_flag() {
         let backend = CliBackend::kiro();
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", true);
@@ -681,7 +819,7 @@ mod tests {
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", true);
 
         assert_eq!(cmd, "codex");
-        assert_eq!(args, vec!["exec", "test prompt"]);
+        assert_eq!(args, vec!["exec", "--yolo", "test prompt"]);
         assert!(stdin.is_none());
         assert!(!args.contains(&"--full-auto".to_string()));
     }
@@ -724,6 +862,7 @@ mod tests {
                 "--verbose",
                 "--output-format",
                 "stream-json",
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
                 "-p",
                 "test prompt"
             ]
@@ -818,7 +957,7 @@ mod tests {
 
     #[test]
     fn test_kiro_with_agent() {
-        let backend = CliBackend::kiro_with_agent("my-agent".to_string());
+        let backend = CliBackend::kiro_with_agent("my-agent".to_string(), &[]);
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
 
         assert_eq!(cmd, "kiro-cli");
@@ -830,6 +969,29 @@ mod tests {
                 "--trust-all-tools",
                 "--agent",
                 "my-agent",
+                "test prompt"
+            ]
+        );
+        assert!(stdin.is_none());
+    }
+
+    #[test]
+    fn test_kiro_with_agent_extra_args() {
+        let extra_args = vec!["--verbose".to_string(), "--debug".to_string()];
+        let backend = CliBackend::kiro_with_agent("my-agent".to_string(), &extra_args);
+        let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "kiro-cli");
+        assert_eq!(
+            args,
+            vec![
+                "chat",
+                "--no-interactive",
+                "--trust-all-tools",
+                "--agent",
+                "my-agent",
+                "--verbose",
+                "--debug",
                 "test prompt"
             ]
         );
@@ -892,12 +1054,66 @@ mod tests {
         let hat_backend = HatBackend::KiroAgent {
             backend_type: "kiro".to_string(),
             agent: "my-agent".to_string(),
+            args: vec![],
         };
         let backend = CliBackend::from_hat_backend(&hat_backend).unwrap();
         let (cmd, args, _, _) = backend.build_command("test", false);
         assert_eq!(cmd, "kiro-cli");
         assert!(args.contains(&"--agent".to_string()));
         assert!(args.contains(&"my-agent".to_string()));
+    }
+
+    #[test]
+    fn test_from_hat_backend_kiro_agent_with_args() {
+        let hat_backend = HatBackend::KiroAgent {
+            backend_type: "kiro".to_string(),
+            agent: "my-agent".to_string(),
+            args: vec!["--verbose".to_string()],
+        };
+        let backend = CliBackend::from_hat_backend(&hat_backend).unwrap();
+        let (cmd, args, _, _) = backend.build_command("test", false);
+        assert_eq!(cmd, "kiro-cli");
+        assert!(args.contains(&"--agent".to_string()));
+        assert!(args.contains(&"my-agent".to_string()));
+        assert!(args.contains(&"--verbose".to_string()));
+    }
+
+    #[test]
+    fn test_from_hat_backend_named_with_args() {
+        let hat_backend = HatBackend::NamedWithArgs {
+            backend_type: "claude".to_string(),
+            args: vec!["--model".to_string(), "claude-sonnet-4".to_string()],
+        };
+        let backend = CliBackend::from_hat_backend(&hat_backend).unwrap();
+        assert_eq!(backend.command, "claude");
+        assert!(backend.args.contains(&"--model".to_string()));
+        assert!(backend.args.contains(&"claude-sonnet-4".to_string()));
+    }
+
+    #[test]
+    fn test_codex_named_with_args_dangerous_bypass_normalizes_to_yolo() {
+        let hat_backend = HatBackend::NamedWithArgs {
+            backend_type: "codex".to_string(),
+            args: vec!["--dangerously-bypass-approvals-and-sandbox".to_string()],
+        };
+        let backend = CliBackend::from_hat_backend(&hat_backend).unwrap();
+        let (cmd, args, _, _) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "codex");
+        assert_eq!(args, vec!["exec", "--yolo", "test prompt"]);
+    }
+
+    #[test]
+    fn test_codex_named_with_args_yolo_removes_full_auto() {
+        let hat_backend = HatBackend::NamedWithArgs {
+            backend_type: "codex".to_string(),
+            args: vec!["--yolo".to_string()],
+        };
+        let backend = CliBackend::from_hat_backend(&hat_backend).unwrap();
+        let (cmd, args, _, _) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "codex");
+        assert_eq!(args, vec!["exec", "--yolo", "test prompt"]);
     }
 
     #[test]
@@ -922,7 +1138,14 @@ mod tests {
 
         assert_eq!(cmd, "claude");
         // Should use positional arg (no -p flag)
-        assert_eq!(args, vec!["--dangerously-skip-permissions", "test prompt"]);
+        assert_eq!(
+            args,
+            vec![
+                "--dangerously-skip-permissions",
+                "--disallowedTools=TodoWrite,TaskCreate,TaskUpdate,TaskList,TaskGet",
+                "test prompt"
+            ]
+        );
         assert!(stdin.is_none());
         assert_eq!(backend.prompt_flag, None);
     }
@@ -1053,9 +1276,186 @@ mod tests {
         let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
 
         assert_eq!(cmd, "opencode");
-        // Uses `run` subcommand with positional prompt arg
-        assert_eq!(args, vec!["run", "test prompt"]);
+        // Uses --prompt flag for TUI mode (no `run` subcommand)
+        assert_eq!(args, vec!["--prompt", "test prompt"]);
         assert!(stdin.is_none());
+        assert_eq!(backend.prompt_flag, Some("--prompt".to_string()));
+    }
+
+    #[test]
+    fn test_opencode_interactive_launches_tui_not_headless() {
+        // Issue #96: opencode backend doesn't start interactive session with ralph plan
+        //
+        // The bug: opencode_interactive() uses `opencode run "prompt"` which is headless mode.
+        // The fix: Interactive mode should use `opencode --prompt "prompt"` (without `run`)
+        // to launch the TUI with an initial prompt.
+        //
+        // From `opencode --help`:
+        // - `opencode [project]` = start opencode tui (interactive mode) [default]
+        // - `opencode run [message..]` = run opencode with a message (headless mode)
+        let backend = CliBackend::opencode_interactive();
+        let (cmd, args, _, _) = backend.build_command("test prompt", true);
+
+        assert_eq!(cmd, "opencode");
+        // Interactive mode should NOT include "run" subcommand
+        // `run` makes opencode execute headlessly, which defeats the purpose of interactive mode
+        assert!(
+            !args.contains(&"run".to_string()),
+            "opencode_interactive() should not use 'run' subcommand. \
+             'opencode run' is headless mode, but interactive mode needs TUI. \
+             Expected: opencode --prompt \"test prompt\", got: opencode {}",
+            args.join(" ")
+        );
+        // Should pass prompt via --prompt flag for TUI mode
+        assert!(
+            args.contains(&"--prompt".to_string()),
+            "opencode_interactive() should use --prompt flag for TUI mode. \
+             Expected args to contain '--prompt', got: {:?}",
+            args
+        );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Tests for Pi backend
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_pi_backend() {
+        let backend = CliBackend::pi();
+        let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "pi");
+        assert_eq!(
+            args,
+            vec!["-p", "--mode", "json", "--no-session", "test prompt"]
+        );
+        assert!(stdin.is_none());
+        assert_eq!(backend.output_format, OutputFormat::PiStreamJson);
+        assert_eq!(backend.prompt_flag, None); // Positional argument
+    }
+
+    #[test]
+    fn test_pi_interactive_backend() {
+        let backend = CliBackend::pi_interactive();
+        let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "pi");
+        // No -p, no --mode json, just --no-session + positional prompt
+        assert_eq!(args, vec!["--no-session", "test prompt"]);
+        assert!(stdin.is_none());
+        assert_eq!(backend.output_format, OutputFormat::Text);
         assert_eq!(backend.prompt_flag, None);
+    }
+
+    #[test]
+    fn test_from_name_pi() {
+        let backend = CliBackend::from_name("pi").unwrap();
+        assert_eq!(backend.command, "pi");
+        assert_eq!(backend.prompt_flag, None);
+        assert_eq!(backend.output_format, OutputFormat::PiStreamJson);
+    }
+
+    #[test]
+    fn test_for_interactive_prompt_pi() {
+        let backend = CliBackend::for_interactive_prompt("pi").unwrap();
+        let (cmd, args, stdin, _temp) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "pi");
+        assert_eq!(args, vec!["--no-session", "test prompt"]);
+        assert!(stdin.is_none());
+        assert_eq!(backend.output_format, OutputFormat::Text);
+    }
+
+    #[test]
+    fn test_from_config_pi() {
+        let config = CliConfig {
+            backend: "pi".to_string(),
+            command: None,
+            prompt_mode: "arg".to_string(),
+            ..Default::default()
+        };
+        let backend = CliBackend::from_config(&config).unwrap();
+
+        assert_eq!(backend.command, "pi");
+        assert_eq!(backend.output_format, OutputFormat::PiStreamJson);
+    }
+
+    #[test]
+    fn test_from_hat_backend_named_with_args_pi() {
+        let hat_backend = HatBackend::NamedWithArgs {
+            backend_type: "pi".to_string(),
+            args: vec![
+                "--provider".to_string(),
+                "anthropic".to_string(),
+                "--model".to_string(),
+                "claude-sonnet-4".to_string(),
+            ],
+        };
+        let backend = CliBackend::from_hat_backend(&hat_backend).unwrap();
+        let (cmd, args, _, _) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "pi");
+        // Default args + extra args + prompt
+        assert!(args.contains(&"-p".to_string()));
+        assert!(args.contains(&"--mode".to_string()));
+        assert!(args.contains(&"json".to_string()));
+        assert!(args.contains(&"--no-session".to_string()));
+        assert!(args.contains(&"--provider".to_string()));
+        assert!(args.contains(&"anthropic".to_string()));
+        assert!(args.contains(&"--model".to_string()));
+        assert!(args.contains(&"claude-sonnet-4".to_string()));
+        assert!(args.contains(&"test prompt".to_string()));
+    }
+
+    #[test]
+    fn test_pi_large_prompt_no_temp_file() {
+        // Pi should NOT use temp files (only Claude does)
+        let backend = CliBackend::pi();
+        let large_prompt = "x".repeat(7001);
+        let (cmd, args, _stdin, temp) = backend.build_command(&large_prompt, false);
+
+        assert_eq!(cmd, "pi");
+        assert!(temp.is_none());
+        // Prompt should be passed directly as positional arg
+        assert!(args.last().unwrap().len() > 7000);
+    }
+
+    #[test]
+    fn test_pi_interactive_mode_unchanged() {
+        // Pi has no flags to filter in interactive mode
+        let backend = CliBackend::pi();
+        let (_, args_auto, _, _) = backend.build_command("test prompt", false);
+        let (_, args_interactive, _, _) = backend.build_command("test prompt", true);
+
+        assert_eq!(args_auto, args_interactive);
+    }
+
+    #[test]
+    fn test_custom_args_can_be_appended() {
+        // Verify that custom args can be appended to backend args
+        // This is used for `ralph run -b opencode -- --model="some-model"`
+        let mut backend = CliBackend::opencode();
+
+        // Append custom args
+        let custom_args = vec!["--model=gpt-4".to_string(), "--temperature=0.7".to_string()];
+        backend.args.extend(custom_args.clone());
+
+        // Build command and verify custom args are included
+        let (cmd, args, _, _) = backend.build_command("test prompt", false);
+
+        assert_eq!(cmd, "opencode");
+        // Should have: original args + custom args + prompt
+        assert!(args.contains(&"run".to_string())); // Original arg
+        assert!(args.contains(&"--model=gpt-4".to_string())); // Custom arg
+        assert!(args.contains(&"--temperature=0.7".to_string())); // Custom arg
+        assert!(args.contains(&"test prompt".to_string())); // Prompt
+
+        // Verify order: original args come before custom args
+        let run_idx = args.iter().position(|a| a == "run").unwrap();
+        let model_idx = args.iter().position(|a| a == "--model=gpt-4").unwrap();
+        assert!(
+            run_idx < model_idx,
+            "Original args should come before custom args"
+        );
     }
 }

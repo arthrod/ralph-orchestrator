@@ -8,36 +8,47 @@
 //! - Entry point to the headless orchestration loop
 //! - Event history viewing via `ralph events`
 //! - Project initialization via `ralph init`
-//! - SOP-based planning via `ralph plan` and `ralph task`
+//! - SOP-based planning via `ralph plan`
+//! - Code task generation via `ralph code-task`
+//! - Work item tracking via `ralph task`
 
+mod bot;
+mod display;
+mod doctor;
+mod hats;
 mod init;
+mod interact;
+mod loop_runner;
+mod loops;
+mod memory;
+mod preflight;
 mod presets;
+mod skill_cli;
 mod sop_runner;
+mod task_cli;
+#[cfg(test)]
+mod test_support;
+mod tools;
+mod web;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
-use ralph_adapters::{
-    CliBackend, CliExecutor, ConsoleStreamHandler, PrettyStreamHandler, PtyConfig, PtyExecutor,
-    QuietStreamHandler, TuiStreamHandler, detect_backend,
-};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use ralph_adapters::detect_backend;
 use ralph_core::{
-    EventHistory, EventLogger, EventLoop, EventParser, EventRecord, RalphConfig, Record,
-    SessionRecorder, SummaryWriter, TerminationReason,
+    CheckStatus, EventHistory, LockError, LoopContext, LoopEntry, LoopLock, LoopRegistry,
+    PreflightReport, PreflightRunner, RalphConfig, TerminationReason,
+    worktree::{WorktreeConfig, create_worktree, ensure_gitignore, remove_worktree},
 };
-use ralph_proto::{Event, HatId};
-use ralph_tui::Tui;
-use std::fs::{self, File};
-use std::io::{BufWriter, IsTerminal, Write, stdout};
+use std::fs;
+use std::io::{IsTerminal, Write, stdout};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 // Unix-specific process management for process group leadership
 #[cfg(unix)]
 mod process_management {
-    use nix::unistd::{Pid, setpgid};
+    use nix::unistd::{Pid, getpgrp, setpgid, tcgetpgrp};
+    use std::io::{IsTerminal, stdin, stdout};
     use tracing::debug;
 
     /// Sets up process group leadership.
@@ -46,9 +57,24 @@ mod process_management {
     /// CLI processes (Claude, Kiro, etc.) belong to this group. On termination,
     /// the entire process group receives the signal, preventing orphans."
     pub fn setup_process_group() {
-        // Make ourselves the process group leader
-        // This ensures our child processes are in our process group
+        // Make ourselves the process group leader when safe.
+        // If we're launched by a wrapper (e.g., `npx`), moving to a new process
+        // group can drop us out of the foreground TTY group and break TUI input.
         let pid = Pid::this();
+        let pgrp = getpgrp();
+        if pgrp == pid {
+            debug!("Already process group leader: PID {}", pid);
+            return;
+        }
+
+        if is_foreground_tty_group(pgrp) {
+            debug!(
+                "Skipping setpgid: keeping foreground process group {}",
+                pgrp
+            );
+            return;
+        }
+
         if let Err(e) = setpgid(pid, pid) {
             // EPERM is OK - we're already a process group leader (e.g., started from shell)
             if e != nix::errno::Errno::EPERM {
@@ -59,6 +85,23 @@ mod process_management {
             }
         }
         debug!("Process group initialized: PID {}", pid);
+    }
+
+    fn is_foreground_tty_group(current_pgrp: Pid) -> bool {
+        // Prefer stdin for foreground checks, fall back to stdout.
+        if stdin().is_terminal()
+            && let Ok(fg) = tcgetpgrp(stdin())
+        {
+            return fg == current_pgrp;
+        }
+
+        if stdout().is_terminal()
+            && let Ok(fg) = tcgetpgrp(stdout())
+        {
+            return fg == current_pgrp;
+        }
+
+        false
     }
 }
 
@@ -136,6 +179,18 @@ impl Verbosity {
     /// 3. Config file: (if supported in future)
     /// 4. Default: Normal
     fn resolve(cli_verbose: bool, cli_quiet: bool) -> Self {
+        let env_quiet = std::env::var("RALPH_QUIET").is_ok();
+        let env_verbose = std::env::var("RALPH_VERBOSE").is_ok();
+        Self::resolve_with_env(cli_verbose, cli_quiet, env_quiet, env_verbose)
+    }
+
+    #[allow(clippy::fn_params_excessive_bools)]
+    fn resolve_with_env(
+        cli_verbose: bool,
+        cli_quiet: bool,
+        env_quiet: bool,
+        env_verbose: bool,
+    ) -> Self {
         // CLI flags take precedence
         if cli_quiet {
             return Verbosity::Quiet;
@@ -145,10 +200,10 @@ impl Verbosity {
         }
 
         // Environment variables
-        if std::env::var("RALPH_QUIET").is_ok() {
+        if env_quiet {
             return Verbosity::Quiet;
         }
-        if std::env::var("RALPH_VERBOSE").is_ok() {
+        if env_verbose {
             return Verbosity::Verbose;
         }
 
@@ -166,17 +221,145 @@ pub enum OutputFormat {
     Json,
 }
 
-/// ANSI color codes for terminal output.
-mod colors {
-    pub const RESET: &str = "\x1b[0m";
-    pub const BOLD: &str = "\x1b[1m";
-    pub const DIM: &str = "\x1b[2m";
-    pub const GREEN: &str = "\x1b[32m";
-    pub const YELLOW: &str = "\x1b[33m";
-    pub const RED: &str = "\x1b[31m";
-    pub const CYAN: &str = "\x1b[36m";
-    pub const BLUE: &str = "\x1b[34m";
-    pub const MAGENTA: &str = "\x1b[35m";
+// Re-export colors from display module for use in this file
+use display::colors;
+
+/// Source for configuration: file path, builtin preset, remote URL, or config override.
+#[derive(Debug, Clone)]
+pub enum ConfigSource {
+    /// Local file path (default behavior)
+    File(PathBuf),
+    /// Builtin preset name (e.g., "builtin:feature")
+    Builtin(String),
+    /// Remote URL (e.g., "http://example.com/preset.yml")
+    Remote(String),
+    /// Config override (e.g., "core.scratchpad=.ralph/feature/scratchpad.md")
+    Override { key: String, value: String },
+}
+
+impl ConfigSource {
+    /// Parse a config source string into its variant.
+    ///
+    /// Format:
+    /// - `core.field=value` → Override (for core.* fields)
+    /// - `builtin:preset-name` → Builtin preset
+    /// - `http://...` or `https://...` → Remote URL
+    /// - Anything else → File path
+    fn parse(s: &str) -> Self {
+        // Check for core.* override pattern first (prevents false positives on paths with '=')
+        // Only treat as override if it starts with "core." AND contains '='
+        if s.starts_with("core.")
+            && let Some((key, value)) = s.split_once('=')
+        {
+            return ConfigSource::Override {
+                key: key.to_string(),
+                value: value.to_string(),
+            };
+        }
+        // Existing logic unchanged
+        if let Some(name) = s.strip_prefix("builtin:") {
+            ConfigSource::Builtin(name.to_string())
+        } else if s.starts_with("http://") || s.starts_with("https://") {
+            ConfigSource::Remote(s.to_string())
+        } else {
+            ConfigSource::File(PathBuf::from(s))
+        }
+    }
+}
+
+/// Known core fields that can be overridden via CLI.
+const KNOWN_CORE_FIELDS: &[&str] = &["scratchpad", "specs_dir"];
+
+/// Applies CLI config overrides to the loaded configuration.
+///
+/// Overrides are in the format `core.field=value` and take precedence
+/// over values from the config file.
+pub(crate) fn apply_config_overrides(
+    config: &mut RalphConfig,
+    sources: &[ConfigSource],
+) -> anyhow::Result<()> {
+    for source in sources {
+        if let ConfigSource::Override { key, value } = source {
+            match key.as_str() {
+                "core.scratchpad" => {
+                    config.core.scratchpad = value.clone();
+                }
+                "core.specs_dir" => {
+                    config.core.specs_dir = value.clone();
+                }
+                other => {
+                    // Note: with core.* prefix requirement in parse(), this branch
+                    // only handles unknown core.* fields
+                    let field = other.strip_prefix("core.").unwrap_or(other);
+                    warn!(
+                        "Unknown core field '{}'. Known fields: {}",
+                        field,
+                        KNOWN_CORE_FIELDS.join(", ")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures the scratchpad's parent directory exists, creating it if needed.
+pub(crate) fn ensure_scratchpad_directory(config: &RalphConfig) -> anyhow::Result<()> {
+    let scratchpad_path = config.core.resolve_path(&config.core.scratchpad);
+    if let Some(parent) = scratchpad_path.parent()
+        && !parent.exists()
+    {
+        info!("Creating scratchpad directory: {}", parent.display());
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Loads configuration from file sources with override support.
+///
+/// This is the common sync path used by resume_command and clean_command.
+/// For the full async path (including Remote URLs), see run_command.
+///
+/// Returns the loaded config with overrides applied and workspace_root set.
+pub(crate) fn load_config_with_overrides(
+    config_sources: &[ConfigSource],
+) -> anyhow::Result<RalphConfig> {
+    // Partition sources: file sources vs overrides
+    let (primary_sources, overrides): (Vec<_>, Vec<_>) = config_sources
+        .iter()
+        .partition(|s| !matches!(s, ConfigSource::Override { .. }));
+
+    // Load configuration from first file source, or default ralph.yml
+    let mut config = if let Some(ConfigSource::File(path)) = primary_sources.first() {
+        if path.exists() {
+            RalphConfig::from_file(path)
+                .with_context(|| format!("Failed to load config from {:?}", path))?
+        } else {
+            warn!("Config file {:?} not found, using defaults", path);
+            RalphConfig::default()
+        }
+    } else {
+        // Only overrides specified - load default ralph.yml as base
+        let default_path = PathBuf::from("ralph.yml");
+        if default_path.exists() {
+            RalphConfig::from_file(&default_path)
+                .with_context(|| "Failed to load config from ralph.yml")?
+        } else {
+            RalphConfig::default()
+        }
+    };
+
+    config.normalize();
+
+    // Set workspace_root to current directory
+    config.core.workspace_root =
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+
+    // Apply CLI config overrides
+    let override_sources: Vec<_> = overrides.into_iter().cloned().collect();
+    apply_config_overrides(&mut config, &override_sources)?;
+
+    Ok(config)
 }
 
 /// Ralph Orchestrator - Multi-agent orchestration framework
@@ -189,9 +372,10 @@ struct Cli {
     // ─────────────────────────────────────────────────────────────────────────
     // Global options (available for all subcommands)
     // ─────────────────────────────────────────────────────────────────────────
-    /// Path to configuration file
-    #[arg(short, long, default_value = "ralph.yml", global = true)]
-    config: PathBuf,
+    /// Configuration source: file path, builtin:preset, URL, or core.field=value override.
+    /// Can be specified multiple times. Overrides are applied after config file loading.
+    #[arg(short, long, default_value = "ralph.yml", global = true, action = ArgAction::Append)]
+    config: Vec<String>,
 
     /// Verbose output
     #[arg(short, long, global = true)]
@@ -207,7 +391,18 @@ enum Commands {
     /// Run the orchestration loop (default if no subcommand given)
     Run(RunArgs),
 
-    /// Resume a previously interrupted loop from existing scratchpad
+    /// Run preflight checks to validate configuration and environment
+    Preflight(preflight::PreflightArgs),
+
+    /// Run first-run diagnostics and environment checks
+    Doctor(doctor::DoctorArgs),
+
+    /// Interactive walkthrough of hats, presets, and workflow
+    Tutorial(TutorialArgs),
+
+    /// DEPRECATED: Use `ralph run --continue` instead.
+    /// Resume a previously interrupted loop from existing scratchpad.
+    #[command(hide = true)]
     Resume(ResumeArgs),
 
     /// View event history for debugging
@@ -219,14 +414,32 @@ enum Commands {
     /// Clean up Ralph artifacts (.agent/ directory)
     Clean(CleanArgs),
 
-    /// Emit an event to .agent/events.jsonl with proper JSON formatting
+    /// Emit an event to the current run's events file with proper JSON formatting
     Emit(EmitArgs),
 
     /// Start a Prompt-Driven Development planning session
     Plan(PlanArgs),
 
     /// Generate code task files from descriptions or plans
-    Task(TaskArgs),
+    CodeTask(CodeTaskArgs),
+
+    /// Create code tasks (alias for code-task)
+    Task(CodeTaskArgs),
+
+    /// Ralph's runtime tools (agent-facing)
+    Tools(tools::ToolsArgs),
+
+    /// Manage parallel loops
+    Loops(loops::LoopsArgs),
+
+    /// Manage configured hats
+    Hats(hats::HatsArgs),
+
+    /// Run the web dashboard
+    Web(web::WebArgs),
+
+    /// Manage Telegram bot setup and testing
+    Bot(bot::BotArgs),
 }
 
 /// Arguments for the init subcommand.
@@ -258,6 +471,10 @@ struct RunArgs {
     #[arg(short = 'p', long = "prompt", conflicts_with = "prompt_file")]
     prompt_text: Option<String>,
 
+    /// Override backend from config (cli > config > auto-detect)
+    #[arg(short = 'b', long = "backend", value_name = "BACKEND")]
+    backend: Option<String>,
+
     /// Prompt file path (mutually exclusive with -p/--prompt)
     #[arg(short = 'P', long = "prompt-file", conflicts_with = "prompt_text")]
     prompt_file: Option<PathBuf>,
@@ -274,16 +491,22 @@ struct RunArgs {
     #[arg(long)]
     dry_run: bool,
 
+    /// Continue from existing scratchpad (resume interrupted loop).
+    /// Use this when a previous run was interrupted and you want to
+    /// continue from where it left off.
+    #[arg(long = "continue")]
+    continue_mode: bool,
+
     // ─────────────────────────────────────────────────────────────────────────
     // Execution Mode Options
     // ─────────────────────────────────────────────────────────────────────────
-    /// Enable TUI observation mode for real-time monitoring
+    /// Disable TUI observation mode (TUI is enabled by default)
     #[arg(long, conflicts_with = "autonomous")]
-    tui: bool,
+    no_tui: bool,
 
     /// Force autonomous mode (headless, non-interactive).
     /// Overrides default_mode from config.
-    #[arg(short, long, conflicts_with = "tui")]
+    #[arg(short, long, conflicts_with = "no_tui")]
     autonomous: bool,
 
     /// Idle timeout in seconds for interactive mode (default: 30).
@@ -291,6 +514,27 @@ struct RunArgs {
     /// Set to 0 to disable idle timeout.
     #[arg(long)]
     idle_timeout: Option<u32>,
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Multi-Loop Concurrency Options
+    // ─────────────────────────────────────────────────────────────────────────
+    /// Wait for the primary loop slot instead of spawning into a worktree.
+    /// Use this when you want to ensure only one loop runs at a time.
+    #[arg(long)]
+    exclusive: bool,
+
+    /// Skip automatic merge after loop completes (keep worktree for manual handling).
+    /// Only relevant for parallel loops running in worktrees.
+    #[arg(long)]
+    no_auto_merge: bool,
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Preflight Options
+    // ─────────────────────────────────────────────────────────────────────────
+    /// Skip preflight checks before loop start.
+    /// Overrides features.preflight.enabled from config.
+    #[arg(long)]
+    skip_preflight: bool,
 
     // ─────────────────────────────────────────────────────────────────────────
     // Verbosity Options
@@ -306,6 +550,10 @@ struct RunArgs {
     /// Record session to JSONL file for replay testing
     #[arg(long, value_name = "FILE")]
     record_session: Option<PathBuf>,
+
+    /// Custom backend command and arguments (use after --)
+    #[arg(last = true)]
+    custom_args: Vec<String>,
 }
 
 /// Arguments for the resume subcommand.
@@ -318,12 +566,12 @@ struct ResumeArgs {
     #[arg(long)]
     max_iterations: Option<u32>,
 
-    /// Enable TUI observation mode for real-time monitoring
+    /// Disable TUI observation mode (TUI is enabled by default)
     #[arg(long, conflicts_with = "autonomous")]
-    tui: bool,
+    no_tui: bool,
 
     /// Force autonomous mode
-    #[arg(short, long, conflicts_with = "tui")]
+    #[arg(short, long, conflicts_with = "no_tui")]
     autonomous: bool,
 
     /// Idle timeout in seconds for TUI mode
@@ -362,7 +610,7 @@ struct EventsArgs {
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
     format: OutputFormat,
 
-    /// Path to events file (default: .agent/events.jsonl)
+    /// Path to events file (default: auto-detects current run)
     #[arg(long)]
     file: Option<PathBuf>,
 
@@ -377,6 +625,10 @@ struct CleanArgs {
     /// Preview what would be deleted without actually deleting
     #[arg(long)]
     dry_run: bool,
+
+    /// Clean diagnostic logs instead of .agent directory
+    #[arg(long)]
+    diagnostics: bool,
 }
 
 /// Arguments for the emit subcommand.
@@ -397,9 +649,17 @@ struct EmitArgs {
     #[arg(long)]
     pub ts: Option<String>,
 
-    /// Path to events file (defaults to .agent/events.jsonl)
-    #[arg(long, default_value = ".agent/events.jsonl")]
+    /// Path to events file (defaults to .ralph/events.jsonl)
+    #[arg(long, default_value = ".ralph/events.jsonl")]
     pub file: PathBuf,
+}
+
+/// Arguments for the tutorial subcommand.
+#[derive(Parser, Debug)]
+struct TutorialArgs {
+    /// Skip prompts and print the tutorial in one pass
+    #[arg(long)]
+    no_input: bool,
 }
 
 /// Arguments for the plan subcommand.
@@ -416,6 +676,10 @@ struct PlanArgs {
     /// Backend to use (overrides config and auto-detection)
     #[arg(short, long, value_name = "BACKEND")]
     backend: Option<String>,
+
+    /// Custom backend command and arguments (use after --)
+    #[arg(last = true)]
+    custom_args: Vec<String>,
 }
 
 /// Arguments for the task subcommand.
@@ -424,7 +688,7 @@ struct PlanArgs {
 /// This is a thin wrapper that spawns the AI backend with the bundled
 /// code-task-generator SOP, bypassing Ralph's event loop entirely.
 #[derive(Parser, Debug)]
-struct TaskArgs {
+struct CodeTaskArgs {
     /// Input: description text or path to PDD plan file
     #[arg(value_name = "INPUT")]
     input: Option<String>,
@@ -432,6 +696,10 @@ struct TaskArgs {
     /// Backend to use (overrides config and auto-detection)
     #[arg(short, long, value_name = "BACKEND")]
     backend: Option<String>,
+
+    /// Custom backend command and arguments (use after --)
+    #[arg(last = true)]
+    custom_args: Vec<String>,
 }
 
 #[tokio::main]
@@ -443,20 +711,54 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Detect if TUI mode is requested - TUI owns the terminal, so logs must not go to stdout
+    // TUI is enabled by default unless --no-tui is specified or --autonomous is used
     let tui_enabled = match &cli.command {
-        Some(Commands::Run(args)) => args.tui,
-        Some(Commands::Resume(args)) => args.tui,
+        Some(Commands::Run(args)) => !args.no_tui && !args.autonomous,
+        Some(Commands::Resume(args)) => !args.no_tui && !args.autonomous,
+        None => true,
         _ => false,
     };
 
     // Initialize logging - suppress in TUI mode to avoid corrupting the display
     let filter = if cli.verbose { "debug" } else { "info" };
+
+    // Check if diagnostics are enabled
+    let diagnostics_enabled = std::env::var("RALPH_DIAGNOSTICS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+
     if tui_enabled {
-        // TUI mode: logs would corrupt the display, so we suppress them entirely.
-        // For debugging TUI issues, set RALPH_DEBUG_LOG=1 to write to .agent/ralph.log
-        if std::env::var("RALPH_DEBUG_LOG").is_ok() {
-            let log_path = std::path::Path::new(".agent").join("ralph.log");
-            if let Ok(file) = std::fs::File::create(&log_path) {
+        // TUI mode: logs would corrupt the display, so write to a rotating log file
+        if let Ok((file, _log_path)) =
+            ralph_core::diagnostics::create_log_file(std::path::Path::new("."))
+        {
+            if diagnostics_enabled {
+                use ralph_core::diagnostics::DiagnosticTraceLayer;
+                use tracing_subscriber::prelude::*;
+
+                if let Ok(collector) =
+                    ralph_core::diagnostics::DiagnosticsCollector::new(std::path::Path::new("."))
+                    && let Some(session_dir) = collector.session_dir()
+                {
+                    if let Ok(trace_layer) = DiagnosticTraceLayer::new(session_dir) {
+                        tracing_subscriber::registry()
+                            .with(
+                                tracing_subscriber::fmt::layer()
+                                    .with_writer(std::sync::Mutex::new(file))
+                                    .with_ansi(false),
+                            )
+                            .with(tracing_subscriber::EnvFilter::new(filter))
+                            .with(trace_layer)
+                            .init();
+                    } else {
+                        tracing_subscriber::fmt()
+                            .with_env_filter(filter)
+                            .with_writer(std::sync::Mutex::new(file))
+                            .with_ansi(false)
+                            .init();
+                    }
+                }
+            } else {
                 tracing_subscriber::fmt()
                     .with_env_filter(filter)
                     .with_writer(std::sync::Mutex::new(file))
@@ -464,60 +766,358 @@ async fn main() -> Result<()> {
                     .init();
             }
         }
-        // If RALPH_DEBUG_LOG is not set or file creation fails, no logging (default)
+        // If log file creation fails, silently continue without logging
     } else {
         // Normal mode: logs go to stdout
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        if diagnostics_enabled {
+            // Normal mode + diagnostics: stdout + trace layer
+            use ralph_core::diagnostics::DiagnosticTraceLayer;
+            use tracing_subscriber::prelude::*;
+
+            if let Ok(collector) =
+                ralph_core::diagnostics::DiagnosticsCollector::new(std::path::Path::new("."))
+                && let Some(session_dir) = collector.session_dir()
+            {
+                if let Ok(trace_layer) = DiagnosticTraceLayer::new(session_dir) {
+                    tracing_subscriber::registry()
+                        .with(tracing_subscriber::fmt::layer())
+                        .with(tracing_subscriber::EnvFilter::new(filter))
+                        .with(trace_layer)
+                        .init();
+                } else {
+                    // Fallback: just stdout
+                    tracing_subscriber::fmt().with_env_filter(filter).init();
+                }
+            } else {
+                // Fallback: just stdout
+                tracing_subscriber::fmt().with_env_filter(filter).init();
+            }
+        } else {
+            // Normal mode without diagnostics: just stdout
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
     }
 
+    // Parse all config sources from CLI
+    let config_sources: Vec<ConfigSource> =
+        cli.config.iter().map(|s| ConfigSource::parse(s)).collect();
+
     match cli.command {
-        Some(Commands::Run(args)) => run_command(cli.config, cli.verbose, cli.color, args).await,
+        Some(Commands::Run(args)) => {
+            run_command(&config_sources, cli.verbose, cli.color, args).await
+        }
+        Some(Commands::Preflight(args)) => {
+            preflight::execute(&config_sources, args, cli.color.should_use_colors()).await
+        }
+        Some(Commands::Doctor(args)) => {
+            doctor::execute(&config_sources, args, cli.color.should_use_colors()).await
+        }
+        Some(Commands::Tutorial(args)) => tutorial_command(cli.color, args),
         Some(Commands::Resume(args)) => {
-            resume_command(cli.config, cli.verbose, cli.color, args).await
+            resume_command(&config_sources, cli.verbose, cli.color, args).await
         }
         Some(Commands::Events(args)) => events_command(cli.color, args),
         Some(Commands::Init(args)) => init_command(cli.color, args),
-        Some(Commands::Clean(args)) => clean_command(cli.config, cli.color, args),
+        Some(Commands::Clean(args)) => clean_command(&config_sources, cli.color, args),
         Some(Commands::Emit(args)) => emit_command(cli.color, args),
-        Some(Commands::Plan(args)) => plan_command(cli.config, cli.color, args),
-        Some(Commands::Task(args)) => task_command(cli.config, cli.color, args),
+        Some(Commands::Plan(args)) => plan_command(&config_sources, cli.color, args),
+        Some(Commands::CodeTask(args)) => code_task_command(&config_sources, cli.color, args),
+        Some(Commands::Task(args)) => code_task_command(&config_sources, cli.color, args),
+        Some(Commands::Tools(args)) => tools::execute(args, cli.color.should_use_colors()).await,
+        Some(Commands::Loops(args)) => loops::execute(args, cli.color.should_use_colors()),
+        Some(Commands::Hats(args)) => {
+            hats::execute(&config_sources, args, cli.color.should_use_colors())
+        }
+        Some(Commands::Web(args)) => web::execute(args).await,
+        Some(Commands::Bot(args)) => {
+            bot::execute(args, &config_sources, cli.color.should_use_colors()).await
+        }
         None => {
-            // Default to run with no overrides (backwards compatibility)
+            // Default to run with TUI enabled (new default behavior)
             let args = RunArgs {
                 prompt_text: None,
                 prompt_file: None,
+                backend: None,
                 max_iterations: None,
                 completion_promise: None,
                 dry_run: false,
-                tui: false,
+                continue_mode: false,
+                no_tui: false, // TUI enabled by default
                 autonomous: false,
                 idle_timeout: None,
+                exclusive: false,
+                no_auto_merge: false,
+                skip_preflight: false,
                 verbose: false,
                 quiet: false,
                 record_session: None,
+                custom_args: Vec::new(),
             };
-            run_command(cli.config, cli.verbose, cli.color, args).await
+            run_command(&config_sources, cli.verbose, cli.color, args).await
+        }
+    }
+}
+
+fn format_preflight_summary(report: &PreflightReport) -> String {
+    let icons: Vec<String> = report
+        .checks
+        .iter()
+        .map(|check| {
+            let icon = match check.status {
+                CheckStatus::Pass => "✓",
+                CheckStatus::Warn => "⚠",
+                CheckStatus::Fail => "✗",
+            };
+            format!("{icon} {}", check.name)
+        })
+        .collect();
+
+    let summary = if icons.is_empty() {
+        "no checks".to_string()
+    } else {
+        icons.join(" ")
+    };
+
+    let suffix = if report.failures > 0 {
+        format!(
+            " ({} failure{})",
+            report.failures,
+            if report.failures == 1 { "" } else { "s" }
+        )
+    } else if report.warnings > 0 {
+        format!(
+            " ({} warning{})",
+            report.warnings,
+            if report.warnings == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+
+    format!("{summary}{suffix}")
+}
+
+enum AutoPreflightMode {
+    DryRun,
+    Run,
+}
+
+fn preflight_failure_detail(report: &PreflightReport, strict: bool) -> String {
+    if strict && report.warnings > 0 {
+        format!(
+            "{} failure{}, {} warning{}",
+            report.failures,
+            if report.failures == 1 { "" } else { "s" },
+            report.warnings,
+            if report.warnings == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "{} failure{}",
+            report.failures,
+            if report.failures == 1 { "" } else { "s" }
+        )
+    }
+}
+
+async fn run_auto_preflight(
+    config: &RalphConfig,
+    skip_preflight: bool,
+    verbose: bool,
+    mode: AutoPreflightMode,
+) -> Result<Option<PreflightReport>> {
+    if skip_preflight || !config.features.preflight.enabled {
+        return Ok(None);
+    }
+
+    let runner = PreflightRunner::default_checks();
+    let mut report = if config.features.preflight.skip.is_empty() {
+        runner.run_all(config).await
+    } else {
+        let skip_lower: std::collections::HashSet<String> = config
+            .features
+            .preflight
+            .skip
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        let selected: Vec<String> = runner
+            .check_names()
+            .into_iter()
+            .filter(|name| !skip_lower.contains(&name.to_lowercase()))
+            .map(|name| name.to_string())
+            .collect();
+        runner.run_selected(config, &selected).await
+    };
+
+    let effective_passed = if config.features.preflight.strict {
+        report.failures == 0 && report.warnings == 0
+    } else {
+        report.failures == 0
+    };
+    report.passed = effective_passed;
+
+    match mode {
+        AutoPreflightMode::DryRun => Ok(Some(report)),
+        AutoPreflightMode::Run => {
+            print_preflight_summary(&report, verbose, "Preflight: ", false);
+            if !effective_passed {
+                let detail = preflight_failure_detail(&report, config.features.preflight.strict);
+                anyhow::bail!(
+                    "Preflight checks failed ({}). Fix the issues above or use --skip-preflight to bypass.",
+                    detail
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn print_preflight_summary(
+    report: &PreflightReport,
+    verbose: bool,
+    prefix: &str,
+    use_stdout: bool,
+) {
+    let summary = format_preflight_summary(report);
+    if use_stdout {
+        println!("{prefix}{summary}");
+    } else {
+        eprintln!("{prefix}{summary}");
+    }
+
+    let emit = |line: String| {
+        if use_stdout {
+            println!("{line}");
+        } else {
+            eprintln!("{line}");
+        }
+    };
+
+    for check in &report.checks {
+        if check.status == CheckStatus::Fail
+            && let Some(message) = &check.message
+        {
+            emit(format!("  ✗ {}: {}", check.name, message));
+        }
+    }
+
+    if verbose {
+        for check in &report.checks {
+            if check.status == CheckStatus::Warn
+                && let Some(message) = &check.message
+            {
+                emit(format!("  ⚠ {}: {}", check.name, message));
+            }
         }
     }
 }
 
 async fn run_command(
-    config_path: PathBuf,
+    config_sources: &[ConfigSource],
     verbose: bool,
     color_mode: ColorMode,
     args: RunArgs,
 ) -> Result<()> {
-    // Load configuration
-    let mut config = if config_path.exists() {
-        RalphConfig::from_file(&config_path)
-            .with_context(|| format!("Failed to load config from {:?}", config_path))?
+    // Partition sources: file/builtin/remote sources vs overrides
+    let (primary_sources, overrides): (Vec<_>, Vec<_>) = config_sources
+        .iter()
+        .partition(|s| !matches!(s, ConfigSource::Override { .. }));
+
+    // Warn if multiple config sources are specified
+    if primary_sources.len() > 1 {
+        warn!("Multiple config sources specified, using first one. Others ignored.");
+    }
+
+    // Load configuration based on first primary source, or default if only overrides
+    let mut config = if let Some(source) = primary_sources.first() {
+        match source {
+            ConfigSource::File(path) => {
+                if path.exists() {
+                    RalphConfig::from_file(path)
+                        .with_context(|| format!("Failed to load config from {:?}", path))?
+                } else {
+                    warn!("Config file {:?} not found, using defaults", path);
+                    RalphConfig::default()
+                }
+            }
+            ConfigSource::Builtin(name) => {
+                let preset = presets::get_preset(name).ok_or_else(|| {
+                    let available = presets::preset_names().join(", ");
+                    anyhow::anyhow!(
+                        "Unknown preset '{}'. Run `ralph run --list-presets` to see available presets.\n\nAvailable: {}",
+                        name,
+                        available
+                    )
+                })?;
+                RalphConfig::parse_yaml(preset.content)
+                    .with_context(|| format!("Failed to parse builtin preset '{}'", name))?
+            }
+            ConfigSource::Remote(url) => {
+                info!("Fetching config from {}", url);
+                let response = reqwest::get(url)
+                    .await
+                    .with_context(|| format!("Failed to fetch config from {}", url))?;
+
+                if !response.status().is_success() {
+                    anyhow::bail!(
+                        "Failed to fetch config from {}: HTTP {}",
+                        url,
+                        response.status()
+                    );
+                }
+
+                let content = response
+                    .text()
+                    .await
+                    .with_context(|| format!("Failed to read config content from {}", url))?;
+
+                RalphConfig::parse_yaml(&content)
+                    .with_context(|| format!("Failed to parse config from {}", url))?
+            }
+            ConfigSource::Override { .. } => unreachable!("Partitioned out overrides"),
+        }
     } else {
-        warn!("Config file {:?} not found, using defaults", config_path);
-        RalphConfig::default()
+        // Only overrides specified - load default ralph.yml as base
+        let default_path = PathBuf::from("ralph.yml");
+        if default_path.exists() {
+            RalphConfig::from_file(&default_path)
+                .with_context(|| "Failed to load config from ralph.yml")?
+        } else {
+            warn!("Config file ralph.yml not found, using defaults");
+            RalphConfig::default()
+        }
     };
 
     // Normalize v1 flat fields into v2 nested structure
     config.normalize();
+
+    // Set workspace_root to current directory (critical for E2E tests in isolated workspaces).
+    // This must happen after config load because workspace_root has #[serde(skip)] and
+    // defaults to cwd at deserialize time - but we need it set to the actual runtime cwd.
+    config.core.workspace_root =
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+
+    // Apply CLI config overrides (takes precedence over config file values)
+    let override_sources: Vec<_> = overrides.into_iter().cloned().collect();
+    apply_config_overrides(&mut config, &override_sources)?;
+
+    // Handle --continue mode: check scratchpad exists before proceeding
+    let resume = args.continue_mode;
+    if resume {
+        let scratchpad_path = std::path::Path::new(&config.core.scratchpad);
+        if !scratchpad_path.exists() {
+            anyhow::bail!(
+                "Cannot continue: scratchpad not found at '{}'. \
+                 Start a fresh run with `ralph run`.",
+                config.core.scratchpad
+            );
+        }
+        info!(
+            "Found existing scratchpad at '{}', continuing from previous state",
+            config.core.scratchpad
+        );
+    }
 
     // Apply CLI overrides (after normalization so they take final precedence)
     // Per spec: CLI -p and -P are mutually exclusive (enforced by clap)
@@ -539,15 +1139,21 @@ async fn run_command(
     }
 
     // Apply execution mode overrides per spec
+    // TUI is enabled by default (unless --no-tui is specified)
     if args.autonomous {
         config.cli.default_mode = "autonomous".to_string();
-    } else if args.tui {
+    } else if !args.no_tui {
         config.cli.default_mode = "interactive".to_string();
     }
 
     // Override idle timeout if specified
     if let Some(timeout) = args.idle_timeout {
         config.cli.idle_timeout_secs = timeout;
+    }
+
+    // Apply backend override from CLI (takes precedence over config)
+    if let Some(backend) = args.backend {
+        config.cli.backend = backend;
     }
 
     // Validate configuration and emit warnings
@@ -577,7 +1183,16 @@ async fn run_command(
         }
     }
 
+    let preflight_verbose = verbose || args.verbose;
+
     if args.dry_run {
+        let preflight_report = run_auto_preflight(
+            &config,
+            args.skip_preflight,
+            preflight_verbose,
+            AutoPreflightMode::DryRun,
+        )
+        .await?;
         println!("Dry run mode - configuration:");
         println!(
             "  Hats: {}",
@@ -606,6 +1221,8 @@ async fn run_command(
         );
         println!("  Max iterations: {}", config.event_loop.max_iterations);
         println!("  Max runtime: {}s", config.event_loop.max_runtime_seconds);
+        println!("  Scratchpad: {}", config.core.scratchpad);
+        println!("  Specs dir: {}", config.core.specs_dir);
         println!("  Backend: {}", config.cli.backend);
         println!("  Verbose: {}", config.verbose);
         // Execution mode info
@@ -616,20 +1233,246 @@ async fn run_command(
         if !warnings.is_empty() {
             println!("  Warnings: {}", warnings.len());
         }
+        if let Some(report) = preflight_report.as_ref() {
+            print_preflight_summary(report, preflight_verbose, "  Preflight: ", true);
+        }
         return Ok(());
     }
 
+    // Ensure scratchpad directory exists (auto-create with depth limit)
+    // This is done after dry-run check to avoid creating directories during dry-run
+    ensure_scratchpad_directory(&config)?;
+
+    // Get the prompt for lock metadata (short version for display)
+    // When prompt_file is used, read its content for the summary instead of showing the file path
+    let prompt_summary = config
+        .event_loop
+        .prompt
+        .clone()
+        .or_else(|| {
+            let prompt_file = &config.event_loop.prompt_file;
+            if prompt_file.is_empty() {
+                None
+            } else {
+                let path = std::path::Path::new(prompt_file);
+                if path.exists() {
+                    std::fs::read_to_string(path).ok()
+                } else {
+                    None
+                }
+            }
+        })
+        .map(|p| {
+            if p.len() > 100 {
+                format!("{}...", &p[..100])
+            } else {
+                p
+            }
+        })
+        .unwrap_or_else(|| "[no prompt]".to_string());
+
+    let mut pending_worktree_registration: Option<LoopEntry> = None;
+
+    // Try to acquire the loop lock for multi-loop concurrency support
+    // This implements the lock detection flow from the multi-loop spec
+    let workspace_root = &config.core.workspace_root;
+    let (loop_context, _lock_guard) = match LoopLock::try_acquire(workspace_root, &prompt_summary) {
+        Ok(guard) => {
+            // We're the primary loop - run in place
+            debug!("Acquired loop lock, running as primary loop");
+            let context = LoopContext::primary(workspace_root.clone());
+            (context, Some(guard))
+        }
+        Err(LockError::AlreadyLocked(existing)) => {
+            // Another loop is running
+            if args.exclusive {
+                // --exclusive: wait for the lock instead of spawning worktree
+                info!(
+                    "Loop lock held by PID {} (started {}), waiting for lock (--exclusive mode)...",
+                    existing.pid, existing.started
+                );
+                let guard = LoopLock::acquire_blocking(workspace_root, &prompt_summary)
+                    .context("Failed to acquire loop lock in exclusive mode")?;
+                debug!("Acquired loop lock after waiting");
+                let context = LoopContext::primary(workspace_root.clone());
+                (context, Some(guard))
+            } else if !config.features.parallel {
+                // Parallel loops disabled via config - error out
+                anyhow::bail!(
+                    "Another loop is already running (PID {}, prompt: \"{}\"). \
+                    Parallel loops are disabled in config (features.parallel: false). \
+                    Use --exclusive to wait for the lock, or enable parallel loops.",
+                    existing.pid,
+                    existing.prompt.chars().take(50).collect::<String>()
+                );
+            } else {
+                // Auto-spawn into worktree
+                info!(
+                    "Loop lock held by PID {} ({}), spawning parallel loop in worktree",
+                    existing.pid,
+                    existing.prompt.chars().take(50).collect::<String>()
+                );
+
+                let worktree_config = WorktreeConfig::default();
+
+                // Generate memorable loop ID (adjective-noun only, no prompt keywords)
+                // This ID will be used consistently for: registry ID, worktree path, and branch name
+                let name_generator =
+                    ralph_core::LoopNameGenerator::from_config(&config.features.loop_naming);
+                let loop_id = name_generator.generate_memorable_unique(|name| {
+                    ralph_core::worktree_exists(workspace_root, name, &worktree_config)
+                });
+
+                // Ensure worktree directory is in .gitignore
+                ensure_gitignore(workspace_root, ".worktrees")
+                    .context("Failed to update .gitignore for worktrees")?;
+
+                // Create the worktree
+                let worktree = create_worktree(workspace_root, &loop_id, &worktree_config)
+                    .context("Failed to create worktree for parallel loop")?;
+
+                info!(
+                    "Created worktree at {} on branch {}",
+                    worktree.path.display(),
+                    worktree.branch
+                );
+
+                // Create loop context for the worktree
+                let context = LoopContext::worktree(
+                    loop_id.clone(),
+                    worktree.path.clone(),
+                    workspace_root.clone(),
+                );
+
+                // Set up all worktree symlinks (memories, specs, code tasks)
+                context
+                    .setup_worktree_symlinks()
+                    .context("Failed to create symlinks in worktree")?;
+
+                // Generate context file with worktree metadata
+                context
+                    .generate_context_file(&worktree.branch, &prompt_summary)
+                    .context("Failed to generate context file in worktree")?;
+
+                // Register this loop after preflight succeeds so failed runs
+                // don't leave stale registry entries behind.
+                let entry = LoopEntry::with_id(
+                    &loop_id,
+                    &prompt_summary,
+                    Some(worktree.path.to_string_lossy().to_string()),
+                    worktree.path.to_string_lossy().to_string(),
+                );
+                pending_worktree_registration = Some(entry);
+
+                // Update config to use worktree paths
+                // The scratchpad and other paths should resolve to the worktree
+                // Note: We keep the lock guard as None since worktree loops don't hold the primary lock
+
+                (context, None)
+            }
+        }
+        Err(LockError::UnsupportedPlatform) => {
+            // Non-Unix: just run without locking (single-loop fallback)
+            warn!("Loop locking not supported on this platform, running without lock");
+            let context = LoopContext::primary(workspace_root.clone());
+            (context, None)
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context("Failed to acquire loop lock"));
+        }
+    };
+
+    // Update workspace_root in config if running in worktree
+    if !loop_context.is_primary() {
+        config.core.workspace_root = loop_context.workspace().to_path_buf();
+        // Also update scratchpad path to use worktree location
+        config.core.scratchpad = loop_context.scratchpad_path().to_string_lossy().to_string();
+        debug!(
+            "Running in worktree: workspace={}, scratchpad={}",
+            config.core.workspace_root.display(),
+            config.core.scratchpad
+        );
+    }
+
+    // Ensure directories exist in the loop context
+    loop_context
+        .ensure_directories()
+        .context("Failed to create loop directories")?;
+
+    if let Err(err) = run_auto_preflight(
+        &config,
+        args.skip_preflight,
+        preflight_verbose,
+        AutoPreflightMode::Run,
+    )
+    .await
+    {
+        if !loop_context.is_primary()
+            && let Err(clean_err) =
+                remove_worktree(loop_context.repo_root(), loop_context.workspace())
+        {
+            warn!(
+                "Preflight failed; unable to remove worktree {}: {}",
+                loop_context.workspace().display(),
+                clean_err
+            );
+        }
+        return Err(err);
+    }
+
+    if let Some(entry) = pending_worktree_registration {
+        let registry = LoopRegistry::new(loop_context.repo_root());
+        registry
+            .register(entry)
+            .context("Failed to register loop in registry")?;
+    }
+
     // Run the orchestration loop and exit with proper exit code
-    let enable_tui = args.tui;
+    // TUI is enabled by default (unless --no-tui or --autonomous is specified)
+    let enable_tui = !args.no_tui && !args.autonomous;
     let verbosity = Verbosity::resolve(verbose || args.verbose, args.quiet);
-    let reason = run_loop(
+    let custom_args = args.custom_args;
+    // --no-auto-merge CLI flag overrides config.features.auto_merge
+    let auto_merge_override = if args.no_auto_merge {
+        Some(false)
+    } else {
+        None
+    };
+    let workspace_root = config.core.workspace_root.clone();
+    let reason = loop_runner::run_loop_impl(
         config,
         color_mode,
+        resume,
         enable_tui,
         verbosity,
         args.record_session,
+        Some(loop_context),
+        custom_args,
+        auto_merge_override,
     )
     .await?;
+
+    // Handle restart: exec-replace current process with same CLI args
+    if matches!(reason, TerminationReason::RestartRequested) {
+        let restart_path = std::path::Path::new(&workspace_root).join(".ralph/restart-requested");
+        let _ = std::fs::remove_file(&restart_path);
+        info!("Restart requested — exec-replacing process");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let args: Vec<String> = std::env::args().collect();
+            let err = std::process::Command::new(&args[0]).args(&args[1..]).exec();
+            // exec() only returns on error
+            anyhow::bail!("Failed to exec-replace process: {}", err);
+        }
+
+        #[cfg(not(unix))]
+        {
+            anyhow::bail!("Restart via exec-replace is only supported on Unix");
+        }
+    }
+
     let exit_code = reason.exit_code();
 
     // Use explicit exit for non-zero codes to ensure proper exit status
@@ -642,36 +1485,41 @@ async fn run_command(
 
 /// Resume a previously interrupted loop from existing scratchpad.
 ///
+/// DEPRECATED: Use `ralph run --continue` instead.
+///
 /// Per spec: "When loop terminates due to safeguard (not completion promise),
-/// user can run `ralph resume` to restart reading existing scratchpad,
+/// user can run `ralph run --continue` to restart reading existing scratchpad,
 /// continuing from where it left off."
 async fn resume_command(
-    config_path: PathBuf,
+    config_sources: &[ConfigSource],
     verbose: bool,
     color_mode: ColorMode,
     args: ResumeArgs,
 ) -> Result<()> {
-    // Load configuration
-    let mut config = if config_path.exists() {
-        RalphConfig::from_file(&config_path)
-            .with_context(|| format!("Failed to load config from {:?}", config_path))?
-    } else {
-        warn!("Config file {:?} not found, using defaults", config_path);
-        RalphConfig::default()
-    };
+    // Show deprecation warning
+    eprintln!(
+        "{}warning:{} `ralph resume` is deprecated. Use `ralph run --continue` instead.",
+        colors::YELLOW,
+        colors::RESET
+    );
 
-    config.normalize();
+    // Load config with overrides applied
+    let mut config = load_config_with_overrides(config_sources)?;
 
     // Check that scratchpad exists (required for resume)
     let scratchpad_path = std::path::Path::new(&config.core.scratchpad);
     if !scratchpad_path.exists() {
         anyhow::bail!(
-            "Cannot resume: scratchpad not found at '{}'. Use `ralph run` to start a new loop.",
+            "Cannot continue: scratchpad not found at '{}'. \
+             Start a fresh run with `ralph run`.",
             config.core.scratchpad
         );
     }
 
-    info!("Found existing scratchpad at '{}'", config.core.scratchpad);
+    info!(
+        "Found existing scratchpad at '{}', continuing from previous state",
+        config.core.scratchpad
+    );
 
     // Apply CLI overrides
     if let Some(max_iter) = args.max_iterations {
@@ -682,9 +1530,10 @@ async fn resume_command(
     }
 
     // Apply execution mode overrides
+    // TUI is enabled by default (unless --no-tui is specified)
     if args.autonomous {
         config.cli.default_mode = "autonomous".to_string();
-    } else if args.tui {
+    } else if !args.no_tui {
         config.cli.default_mode = "interactive".to_string();
     }
 
@@ -723,15 +1572,19 @@ async fn resume_command(
     // Run the orchestration loop in resume mode
     // The key difference: we publish task.resume instead of task.start,
     // signaling the planner to read the existing scratchpad
-    let enable_tui = args.tui;
+    // TUI is enabled by default (unless --no-tui or --autonomous is specified)
+    let enable_tui = !args.no_tui && !args.autonomous;
     let verbosity = Verbosity::resolve(verbose || args.verbose, args.quiet);
-    let reason = run_loop_impl(
+    let reason = loop_runner::run_loop_impl(
         config,
         color_mode,
         true,
         enable_tui,
         verbosity,
         args.record_session,
+        None,       // Deprecated resume command doesn't have loop_context
+        Vec::new(), // Resume command doesn't support custom args
+        None,       // Use config.features.auto_merge (deprecated command)
     )
     .await?;
     let exit_code = reason.exit_code();
@@ -831,9 +1684,13 @@ fn init_command(color_mode: ColorMode, args: InitArgs) -> Result<()> {
 fn events_command(color_mode: ColorMode, args: EventsArgs) -> Result<()> {
     let use_colors = color_mode.should_use_colors();
 
+    // Read events path from marker file, fall back to default if marker doesn't exist
+    // This ensures `ralph events` reads from the same events file as the active run
     let history = match args.file {
         Some(path) => EventHistory::new(path),
-        None => EventHistory::default_path(),
+        None => fs::read_to_string(".ralph/current-events")
+            .map(|s| EventHistory::new(s.trim()))
+            .unwrap_or_else(|_| EventHistory::default_path()),
     };
 
     // Handle clear command
@@ -894,24 +1751,28 @@ fn events_command(color_mode: ColorMode, args: EventsArgs) -> Result<()> {
             println!("{json}");
         }
         OutputFormat::Table => {
-            print_events_table(&records, use_colors);
+            display::print_events_table(&records, use_colors);
         }
     }
 
     Ok(())
 }
 
-fn clean_command(config_path: PathBuf, color_mode: ColorMode, args: CleanArgs) -> Result<()> {
+fn clean_command(
+    config_sources: &[ConfigSource],
+    color_mode: ColorMode,
+    args: CleanArgs,
+) -> Result<()> {
     let use_colors = color_mode.should_use_colors();
 
-    // Load configuration
-    let config = if config_path.exists() {
-        RalphConfig::from_file(&config_path)
-            .with_context(|| format!("Failed to load config from {:?}", config_path))?
-    } else {
-        warn!("Config file {:?} not found, using defaults", config_path);
-        RalphConfig::default()
-    };
+    // If --diagnostics flag is set, clean diagnostics directory
+    if args.diagnostics {
+        let workspace_root = std::env::current_dir().context("Failed to get current directory")?;
+        return ralph_cli::clean_diagnostics(&workspace_root, use_colors, args.dry_run);
+    }
+
+    // Load config with overrides applied
+    let config = load_config_with_overrides(config_sources)?;
 
     // Extract the .agent directory path from scratchpad path
     let scratchpad_path = Path::new(&config.core.scratchpad);
@@ -986,11 +1847,14 @@ fn clean_command(config_path: PathBuf, color_mode: ColorMode, args: CleanArgs) -
     Ok(())
 }
 
-/// Emit an event to .agent/events.jsonl with proper JSON formatting.
+/// Emit an event to the current run's events file with proper JSON formatting.
 ///
 /// This command provides a deterministic way for agents to emit events without
 /// risking malformed JSONL from manual echo commands. All JSON serialization
 /// is handled via serde_json, ensuring proper escaping of payloads.
+///
+/// Events are written to the path specified in `.ralph/current-events` marker file
+/// (created by `ralph run`), or falls back to `.ralph/events.jsonl` if no marker exists.
 fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
     let use_colors = color_mode.should_use_colors();
 
@@ -1021,8 +1885,14 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
         "ts": ts
     });
 
+    // Read events path from marker file, fall back to CLI arg if marker doesn't exist
+    // This ensures `ralph emit` writes to the same events file as the active run
+    let events_file = fs::read_to_string(".ralph/current-events")
+        .map(|s| PathBuf::from(s.trim()))
+        .unwrap_or_else(|_| args.file.clone());
+
     // Ensure parent directory exists
-    if let Some(parent) = args.file.parent()
+    if let Some(parent) = events_file.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
@@ -1033,8 +1903,8 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&args.file)
-        .with_context(|| format!("Failed to open events file: {}", args.file.display()))?;
+        .open(&events_file)
+        .with_context(|| format!("Failed to open events file: {}", events_file.display()))?;
 
     // Write as single-line JSON (JSONL format)
     let json_line = serde_json::to_string(&record)?;
@@ -1055,11 +1925,150 @@ fn emit_command(color_mode: ColorMode, args: EmitArgs) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TutorialStep {
+    title: &'static str,
+    body: &'static [&'static str],
+}
+
+const TUTORIAL_STEPS: &[TutorialStep] = &[
+    TutorialStep {
+        title: "Hats: Event-driven personas",
+        body: &[
+            "Hats are named personas that subscribe to events and publish new events.",
+            "Each hat lists triggers (ex: task.start) and outputs (ex: build.task).",
+            "Inspect hats with: ralph hats list",
+            "Visualize the flow with: ralph hats graph --format ascii",
+        ],
+    },
+    TutorialStep {
+        title: "Presets: Packaged workflows",
+        body: &[
+            "Presets bundle hats, backend, and defaults into a single config.",
+            "List built-ins with: ralph init --list-presets",
+            "Create a config: ralph init --preset <name>",
+            "Run directly: ralph run -c builtin:<name>",
+        ],
+    },
+    TutorialStep {
+        title: "Workflow: The loop lifecycle",
+        body: &[
+            "Write a prompt file (ex: PROMPT.md) or pass --prompt/--prompt-file.",
+            "Run: ralph run -P PROMPT.md or ralph run -p \"...\"",
+            "Ralph emits task.start, hats process events, and the loop ends on done events.",
+            "Artifacts live in .ralph/agent (scratchpad, tasks, memories).",
+            "Check open tasks with: ralph tools task ready",
+        ],
+    },
+];
+
+fn tutorial_steps() -> &'static [TutorialStep] {
+    TUTORIAL_STEPS
+}
+
+/// Runs the interactive tutorial walkthrough.
+fn tutorial_command(color_mode: ColorMode, args: TutorialArgs) -> Result<()> {
+    let use_colors = color_mode.should_use_colors();
+    let interactive = !args.no_input && std::io::stdin().is_terminal();
+    let steps = tutorial_steps();
+
+    print_tutorial_intro(use_colors, interactive);
+
+    for (index, step) in steps.iter().enumerate() {
+        print_tutorial_step(index + 1, steps.len(), step, use_colors);
+        if interactive && index + 1 < steps.len() {
+            prompt_to_continue(use_colors)?;
+        } else {
+            println!();
+        }
+    }
+
+    print_tutorial_outro(use_colors);
+    Ok(())
+}
+
+fn print_tutorial_intro(use_colors: bool, interactive: bool) {
+    if use_colors {
+        println!(
+            "{}{}Ralph Tutorial{}",
+            colors::BOLD,
+            colors::CYAN,
+            colors::RESET
+        );
+        println!(
+            "{}Interactive walkthrough of hats, presets, and workflow.{}",
+            colors::DIM,
+            colors::RESET
+        );
+    } else {
+        println!("Ralph Tutorial");
+        println!("Interactive walkthrough of hats, presets, and workflow.");
+    }
+
+    if !interactive {
+        println!("Non-interactive mode: printing all steps.");
+    }
+
+    println!();
+}
+
+fn print_tutorial_step(index: usize, total: usize, step: &TutorialStep, use_colors: bool) {
+    if use_colors {
+        println!(
+            "{}{}Step {}/{}: {}{}",
+            colors::BOLD,
+            colors::CYAN,
+            index,
+            total,
+            step.title,
+            colors::RESET
+        );
+    } else {
+        println!("Step {}/{}: {}", index, total, step.title);
+    }
+
+    for line in step.body {
+        println!("  - {}", line);
+    }
+}
+
+fn prompt_to_continue(use_colors: bool) -> Result<()> {
+    if use_colors {
+        print!("{}Press Enter to continue...{}", colors::DIM, colors::RESET);
+    } else {
+        print!("Press Enter to continue...");
+    }
+
+    stdout().flush()?;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .context("Failed to read input")?;
+    println!();
+    Ok(())
+}
+
+fn print_tutorial_outro(use_colors: bool) {
+    if use_colors {
+        println!(
+            "{}Tutorial complete. Next: ralph init --list-presets, then ralph run.{}",
+            colors::GREEN,
+            colors::RESET
+        );
+    } else {
+        println!("Tutorial complete. Next: ralph init --list-presets, then ralph run.");
+    }
+}
+
 /// Starts a Prompt-Driven Development planning session.
 ///
 /// This is a thin wrapper that bypasses Ralph's event loop entirely.
 /// It spawns the AI backend with the bundled PDD SOP for interactive planning.
-fn plan_command(config_path: PathBuf, color_mode: ColorMode, args: PlanArgs) -> Result<()> {
+fn plan_command(
+    config_sources: &[ConfigSource],
+    color_mode: ColorMode,
+    args: PlanArgs,
+) -> Result<()> {
     use sop_runner::{Sop, SopRunConfig, SopRunError};
 
     let use_colors = color_mode.should_use_colors();
@@ -1076,11 +2085,22 @@ fn plan_command(config_path: PathBuf, color_mode: ColorMode, args: PlanArgs) -> 
         println!("Starting {} session...", Sop::Pdd.name());
     }
 
+    // Extract first file source for config path
+    let config_path = config_sources.iter().find_map(|s| match s {
+        ConfigSource::File(path) => Some(path.clone()),
+        _ => None,
+    });
+
     let config = SopRunConfig {
         sop: Sop::Pdd,
         user_input: args.idea,
         backend_override: args.backend,
-        config_path: Some(config_path),
+        config_path,
+        custom_args: if args.custom_args.is_empty() {
+            None
+        } else {
+            Some(args.custom_args)
+        },
     };
 
     sop_runner::run_sop(config).map_err(|e| match e {
@@ -1097,7 +2117,11 @@ fn plan_command(config_path: PathBuf, color_mode: ColorMode, args: PlanArgs) -> 
 ///
 /// This is a thin wrapper that bypasses Ralph's event loop entirely.
 /// It spawns the AI backend with the bundled code-task-generator SOP.
-fn task_command(config_path: PathBuf, color_mode: ColorMode, args: TaskArgs) -> Result<()> {
+fn code_task_command(
+    config_sources: &[ConfigSource],
+    color_mode: ColorMode,
+    args: CodeTaskArgs,
+) -> Result<()> {
     use sop_runner::{Sop, SopRunConfig, SopRunError};
 
     let use_colors = color_mode.should_use_colors();
@@ -1114,11 +2138,22 @@ fn task_command(config_path: PathBuf, color_mode: ColorMode, args: TaskArgs) -> 
         println!("Starting {} session...", Sop::CodeTaskGenerator.name());
     }
 
+    // Extract first file source for config path
+    let config_path = config_sources.iter().find_map(|s| match s {
+        ConfigSource::File(path) => Some(path.clone()),
+        _ => None,
+    });
+
     let config = SopRunConfig {
         sop: Sop::CodeTaskGenerator,
         user_input: args.input,
         backend_override: args.backend,
-        config_path: Some(config_path),
+        config_path,
+        custom_args: if args.custom_args.is_empty() {
+            None
+        } else {
+            Some(args.custom_args)
+        },
     };
 
     sop_runner::run_sop(config).map_err(|e| match e {
@@ -1170,1343 +2205,709 @@ fn list_directory_contents(path: &Path, use_colors: bool, indent: usize) -> Resu
     Ok(())
 }
 
-fn print_events_table(records: &[ralph_core::EventRecord], use_colors: bool) {
-    use colors::*;
-
-    // Header
-    if use_colors {
-        println!(
-            "{BOLD}{DIM}  # │ Time     │ Iteration │ Hat           │ Topic              │ Triggered      │ Payload{RESET}"
-        );
-        println!(
-            "{DIM}────┼──────────┼───────────┼───────────────┼────────────────────┼────────────────┼─────────────────{RESET}"
-        );
-    } else {
-        println!(
-            "  # | Time     | Iteration | Hat           | Topic              | Triggered      | Payload"
-        );
-        println!(
-            "----|----------|-----------|---------------|--------------------|-----------------|-----------------"
-        );
-    }
-
-    for (i, record) in records.iter().enumerate() {
-        let topic_color = get_topic_color(&record.topic);
-        let triggered = record.triggered.as_deref().unwrap_or("-");
-        let payload_preview = if record.payload.len() > 40 {
-            format!("{}...", &record.payload[..40].replace('\n', " "))
-        } else {
-            record.payload.replace('\n', " ")
-        };
-
-        // Extract time portion (HH:MM:SS) from ISO 8601 timestamp
-        let time = record
-            .ts
-            .find('T')
-            .and_then(|t_pos| {
-                let after_t = &record.ts[t_pos + 1..];
-                // Find end of time (before timezone indicator or end of string)
-                let end = after_t
-                    .find(|c| c == 'Z' || c == '+' || c == '-')
-                    .unwrap_or(after_t.len());
-                let time_str = &after_t[..end];
-                // Take only HH:MM:SS (first 8 chars if available)
-                Some(&time_str[..time_str.len().min(8)])
-            })
-            .unwrap_or("-");
-
-        if use_colors {
-            println!(
-                "{DIM}{:>3}{RESET} │ {:<8} │ {:>9} │ {:<13} │ {topic_color}{:<18}{RESET} │ {:<14} │ {DIM}{}{RESET}",
-                i + 1,
-                time,
-                record.iteration,
-                truncate(&record.hat, 13),
-                truncate(&record.topic, 18),
-                truncate(triggered, 14),
-                payload_preview
-            );
-        } else {
-            println!(
-                "{:>3} | {:<8} | {:>9} | {:<13} | {:<18} | {:<14} | {}",
-                i + 1,
-                time,
-                record.iteration,
-                truncate(&record.hat, 13),
-                truncate(&record.topic, 18),
-                truncate(triggered, 14),
-                payload_preview
-            );
-        }
-    }
-
-    // Footer
-    if use_colors {
-        println!("\n{DIM}Total: {} events{RESET}", records.len());
-    } else {
-        println!("\nTotal: {} events", records.len());
-    }
-}
-
-fn get_topic_color(topic: &str) -> &'static str {
-    use colors::*;
-    if topic.starts_with("task.") {
-        CYAN
-    } else if topic.starts_with("build.done") {
-        GREEN
-    } else if topic.starts_with("build.blocked") {
-        RED
-    } else if topic.starts_with("build.") {
-        YELLOW
-    } else if topic.starts_with("review.") {
-        MAGENTA
-    } else {
-        BLUE
-    }
-}
-
-/// Returns the emoji for a hat ID.
-fn hat_emoji(hat_id: &str) -> &'static str {
-    match hat_id {
-        "planner" => "🎩",
-        "builder" => "🔨",
-        "reviewer" => "👀",
-        _ => "🎭",
-    }
-}
-
-/// Prints the iteration demarcation separator.
-///
-/// Per spec: "Each iteration must be clearly demarcated in the output so users can
-/// visually distinguish where one iteration ends and another begins."
-///
-/// Format:
-/// ```text
-/// ═══════════════════════════════════════════════════════════════════════════════
-///  ITERATION 3 │ 🔨 builder │ 2m 15s elapsed │ 3/100
-/// ═══════════════════════════════════════════════════════════════════════════════
-/// ```
-fn print_iteration_separator(
-    iteration: u32,
-    hat_id: &str,
-    elapsed: std::time::Duration,
-    max_iterations: u32,
-    use_colors: bool,
-) {
-    use colors::*;
-
-    let emoji = hat_emoji(hat_id);
-    let elapsed_str = format_elapsed(elapsed);
-
-    // Build the content line (without box chars for measuring)
-    let content = format!(
-        " ITERATION {} │ {} {} │ {} elapsed │ {}/{}",
-        iteration, emoji, hat_id, elapsed_str, iteration, max_iterations
-    );
-
-    // Use fixed width of 79 characters for the box (standard terminal width)
-    let box_width = 79;
-    let separator = "═".repeat(box_width);
-
-    if use_colors {
-        println!("\n{BOLD}{CYAN}{separator}{RESET}");
-        println!("{BOLD}{CYAN}{content}{RESET}");
-        println!("{BOLD}{CYAN}{separator}{RESET}");
-    } else {
-        println!("\n{separator}");
-        println!("{content}");
-        println!("{separator}");
-    }
-}
-
-/// Formats elapsed duration as human-readable string.
-fn format_elapsed(d: std::time::Duration) -> String {
-    let total_secs = d.as_secs();
-    let hours = total_secs / 3600;
-    let minutes = (total_secs % 3600) / 60;
-    let seconds = total_secs % 60;
-
-    if hours > 0 {
-        format!("{}h {}m {}s", hours, minutes, seconds)
-    } else if minutes > 0 {
-        format!("{}m {}s", minutes, seconds)
-    } else {
-        format!("{}s", seconds)
-    }
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max_len - 1])
-    }
-}
-
-/// Builds a map of event topics to hat display information for the TUI.
-///
-/// This allows the TUI to dynamically resolve which hat should be displayed
-/// for any event topic, including custom hats (e.g., "review.security" → "🔒 Security Reviewer").
-///
-/// Only exact topic patterns (non-wildcard) are included to avoid pattern matching complexity.
-fn build_tui_hat_map(
-    registry: &ralph_core::HatRegistry,
-) -> std::collections::HashMap<String, (HatId, String)> {
-    use std::collections::HashMap;
-
-    let mut map = HashMap::new();
-
-    for hat in registry.all() {
-        // For each subscription topic, add exact matches to the map
-        for subscription in &hat.subscriptions {
-            let topic_str = subscription.to_string();
-            // Only add non-wildcard topics
-            if !topic_str.contains('*') {
-                map.insert(topic_str, (hat.id.clone(), hat.name.clone()));
-            }
-        }
-    }
-
-    map
-}
-
-/// Resolves prompt content with proper precedence.
-///
-/// Precedence (highest to lowest):
-/// 1. CLI -p "text" (inline prompt text)
-/// 2. CLI -P path (prompt file path)
-/// 3. Config event_loop.prompt (inline prompt text)
-/// 4. Config event_loop.prompt_file (prompt file path)
-/// 5. Default PROMPT.md
-///
-/// Note: CLI overrides are already applied to config before this function is called.
-fn resolve_prompt_content(event_loop_config: &ralph_core::EventLoopConfig) -> Result<String> {
-    debug!(
-        inline_prompt = ?event_loop_config.prompt.as_ref().map(|s| format!("{}...", &s[..s.len().min(50)])),
-        prompt_file = %event_loop_config.prompt_file,
-        "Resolving prompt content"
-    );
-
-    // Check for inline prompt first (CLI -p or config prompt)
-    if let Some(ref inline_text) = event_loop_config.prompt {
-        debug!(len = inline_text.len(), "Using inline prompt text");
-        return Ok(inline_text.clone());
-    }
-
-    // Check for prompt file (CLI -P or config prompt_file or default)
-    let prompt_file = &event_loop_config.prompt_file;
-    if !prompt_file.is_empty() {
-        let path = std::path::Path::new(prompt_file);
-        debug!(path = %prompt_file, exists = path.exists(), "Checking prompt file");
-        if path.exists() {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read prompt file: {}", prompt_file))?;
-            debug!(path = %prompt_file, len = content.len(), "Read prompt from file");
-            return Ok(content);
-        } else {
-            // File specified but doesn't exist - error with helpful message
-            anyhow::bail!(
-                "Prompt file '{}' not found. Check the path or use -p \"text\" for inline prompt.",
-                prompt_file
-            );
-        }
-    }
-
-    // No valid prompt source found
-    anyhow::bail!(
-        "No prompt specified. Use -p \"text\" for inline prompt, -P path for file, \
-         or create PROMPT.md in the current directory."
-    )
-}
-
-async fn run_loop(
-    config: RalphConfig,
-    color_mode: ColorMode,
-    enable_tui: bool,
-    verbosity: Verbosity,
-    record_session: Option<PathBuf>,
-) -> Result<TerminationReason> {
-    run_loop_impl(
-        config,
-        color_mode,
-        false,
-        enable_tui,
-        verbosity,
-        record_session,
-    )
-    .await
-}
-
-/// Core loop implementation supporting both fresh start and resume modes.
-///
-/// `resume`: If true, publishes `task.resume` instead of `task.start`,
-/// signaling the planner to read existing scratchpad rather than doing fresh gap analysis.
-///
-/// `record_session`: If provided, records all events to the specified JSONL file for replay testing.
-async fn run_loop_impl(
-    config: RalphConfig,
-    color_mode: ColorMode,
-    resume: bool,
-    enable_tui: bool,
-    verbosity: Verbosity,
-    record_session: Option<PathBuf>,
-) -> Result<TerminationReason> {
-    // Set up process group leadership per spec
-    // "The orchestrator must run as a process group leader"
-    process_management::setup_process_group();
-
-    let use_colors = color_mode.should_use_colors();
-
-    // Determine effective execution mode (with fallback logic)
-    // Per spec: Claude backend requires PTY mode to avoid hangs
-    // TUI mode is observation-only - uses streaming mode, not interactive
-    let interactive_requested = config.cli.default_mode == "interactive" && !enable_tui;
-    let user_interactive = if interactive_requested {
-        if stdout().is_terminal() {
-            true
-        } else {
-            warn!("Interactive mode requested but stdout is not a TTY, falling back to autonomous");
-            false
-        }
-    } else {
-        false
-    };
-    // Always use PTY for real-time streaming output (vs buffered CliExecutor)
-    let use_pty = true;
-
-    // Set up signal handling for immediate termination
-    // Per spec:
-    // - SIGINT (Ctrl+C): Immediately terminate child process (SIGTERM → 5s grace → SIGKILL), exit with code 130
-    // - SIGTERM: Same as SIGINT
-    // - SIGHUP: Same as SIGINT
-    //
-    // Use watch channel for interrupt notification so we can race execution vs interrupt
-    let (interrupt_tx, interrupt_rx) = tokio::sync::watch::channel(false);
-
-    // Spawn task to listen for SIGINT (Ctrl+C)
-    let interrupt_tx_sigint = interrupt_tx.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            debug!("Interrupt received (SIGINT), terminating immediately...");
-            let _ = interrupt_tx_sigint.send(true);
-        }
-    });
-
-    // Spawn task to listen for SIGTERM (Unix only)
-    #[cfg(unix)]
-    {
-        let interrupt_tx_sigterm = interrupt_tx.clone();
-        tokio::spawn(async move {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("Failed to register SIGTERM handler");
-            sigterm.recv().await;
-            debug!("SIGTERM received, terminating immediately...");
-            let _ = interrupt_tx_sigterm.send(true);
-        });
-    }
-
-    // Spawn task to listen for SIGHUP (Unix only)
-    #[cfg(unix)]
-    {
-        let interrupt_tx_sighup = interrupt_tx.clone();
-        tokio::spawn(async move {
-            let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                .expect("Failed to register SIGHUP handler");
-            sighup.recv().await;
-            warn!("SIGHUP received (terminal closed), terminating immediately...");
-            let _ = interrupt_tx_sighup.send(true);
-        });
-    }
-
-    // Resolve prompt content with precedence:
-    // 1. CLI -p (inline text)
-    // 2. CLI -P (file path)
-    // 3. Config prompt (inline text)
-    // 4. Config prompt_file (file path)
-    // 5. Default PROMPT.md
-    let prompt_content = resolve_prompt_content(&config.event_loop)?;
-
-    // Initialize event loop
-    let mut event_loop = EventLoop::new(config.clone());
-
-    // For resume mode, we initialize with a different event topic
-    // This tells the planner to read existing scratchpad rather than creating a new one
-    if resume {
-        event_loop.initialize_resume(&prompt_content);
-    } else {
-        event_loop.initialize(&prompt_content);
-    }
-
-    // Set up session recording if requested
-    // This records all events to a JSONL file for replay testing
-    let _session_recorder: Option<Arc<SessionRecorder<BufWriter<File>>>> =
-        if let Some(record_path) = record_session {
-            let file = File::create(&record_path).with_context(|| {
-                format!("Failed to create session recording file: {:?}", record_path)
-            })?;
-            let recorder = Arc::new(SessionRecorder::new(BufWriter::new(file)));
-
-            // Record metadata for the session
-            recorder.record_meta(Record::meta_loop_start(
-                &config.event_loop.prompt_file,
-                config.event_loop.max_iterations,
-                if enable_tui { Some("tui") } else { Some("cli") },
-            ));
-
-            // Wire observer to EventBus so events are recorded
-            let observer = SessionRecorder::make_observer(Arc::clone(&recorder));
-            event_loop.add_observer(observer);
-
-            info!("Session recording enabled: {:?}", record_path);
-            Some(recorder)
-        } else {
-            None
-        };
-
-    // Initialize event logger for debugging
-    let mut event_logger = EventLogger::default_path();
-
-    // Log initial event (task.start or task.resume)
-    let (start_topic, start_triggered) = if resume {
-        ("task.resume", "planner")
-    } else {
-        ("task.start", "planner")
-    };
-    let start_event = Event::new(start_topic, &prompt_content);
-    let start_record =
-        EventRecord::new(0, "loop", &start_event, Some(&HatId::new(start_triggered)));
-    if let Err(e) = event_logger.log(&start_record) {
-        warn!("Failed to log start event: {}", e);
-    }
-
-    // Create backend from config - TUI mode uses the same backend as non-TUI
-    // The TUI is an observation layer that displays output, not a different mode
-    let backend = CliBackend::from_config(&config.cli).map_err(|e| anyhow::Error::new(e))?;
-
-    // Create PTY executor if using interactive mode
-    let mut pty_executor = if use_pty {
-        let idle_timeout_secs = if user_interactive {
-            config.cli.idle_timeout_secs
-        } else {
-            0
-        };
-        let pty_config = PtyConfig {
-            interactive: user_interactive,
-            idle_timeout_secs,
-            ..PtyConfig::from_env()
-        };
-        Some(PtyExecutor::new(backend.clone(), pty_config))
-    } else {
-        None
-    };
-
-    // Create termination signal for TUI shutdown
-    let (terminated_tx, terminated_rx) = tokio::sync::watch::channel(false);
-
-    // Wire TUI with termination signal and shared state
-    // TUI is observation-only - works in both interactive and autonomous modes
-    // Only requirement: stdout must be a terminal for TUI to render
-    let enable_tui = enable_tui && stdout().is_terminal();
-    let (mut tui_handle, tui_state) = if enable_tui {
-        // Build hat map for dynamic topic-to-hat resolution
-        // This allows TUI to display custom hats (e.g., "🔒 Security Reviewer")
-        // instead of generic "ralph" for all events
-        let hat_map = build_tui_hat_map(event_loop.registry());
-        let tui = Tui::new()
-            .with_hat_map(hat_map)
-            .with_termination_signal(terminated_rx);
-
-        // Get shared state before spawning (for content streaming)
-        let state = tui.state();
-
-        // Wire interrupt channel so TUI can signal main loop on Ctrl+C
-        // (raw mode prevents SIGINT from being generated by the OS)
-        let tui = tui.with_interrupt_tx(interrupt_tx.clone());
-
-        let observer = tui.observer();
-        event_loop.add_observer(observer);
-        (
-            Some(tokio::spawn(async move { tui.run().await })),
-            Some(state),
-        )
-    } else {
-        (None, None)
-    };
-
-    // Give TUI task time to initialize (enter alternate screen, enable raw mode)
-    // before the main loop starts doing work
-    if tui_handle.is_some() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    // Log execution mode - hat info already logged by initialize()
-    let exec_mode = if user_interactive {
-        "interactive"
-    } else {
-        "autonomous"
-    };
-    debug!(execution_mode = %exec_mode, "Execution mode configured");
-
-    // Track the last hat to detect hat changes for logging
-    let mut last_hat: Option<HatId> = None;
-
-    // Track consecutive fallback attempts to prevent infinite loops
-    let mut consecutive_fallbacks: u32 = 0;
-    const MAX_FALLBACK_ATTEMPTS: u32 = 3;
-
-    // Helper closure to handle termination (writes summary, prints status)
-    let handle_termination = |reason: &TerminationReason,
-                              state: &ralph_core::LoopState,
-                              scratchpad: &str| {
-        // Per spec: Write summary file on termination
-        let summary_writer = SummaryWriter::default();
-        let scratchpad_path = std::path::Path::new(scratchpad);
-        let scratchpad_opt = if scratchpad_path.exists() {
-            Some(scratchpad_path)
-        } else {
-            None
-        };
-
-        // Get final commit SHA if available
-        let final_commit = get_last_commit_info();
-
-        if let Err(e) = summary_writer.write(reason, state, scratchpad_opt, final_commit.as_deref())
-        {
-            warn!("Failed to write summary file: {}", e);
-        }
-
-        // Print termination info to console (skip in TUI mode - TUI handles display)
-        if !enable_tui {
-            print_termination(reason, state, use_colors);
-        }
-    };
-
-    // Main orchestration loop
-    loop {
-        // Check for interrupt signal at start of each iteration
-        // This catches TUI Ctrl+C (via interrupt_tx) before printing iteration separator
-        if *interrupt_rx.borrow() {
-            #[cfg(unix)]
-            {
-                use nix::sys::signal::{Signal, killpg};
-                use nix::unistd::getpgrp;
-                let pgid = getpgrp();
-                debug!(
-                    "Interrupt detected at loop start, sending SIGTERM to process group {}",
-                    pgid
-                );
-                let _ = killpg(pgid, Signal::SIGTERM);
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                let _ = killpg(pgid, Signal::SIGKILL);
-            }
-            let reason = TerminationReason::Interrupted;
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-            handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-            // Signal TUI to exit immediately on interrupt
-            let _ = terminated_tx.send(true);
-            return Ok(reason);
-        }
-
-        // Check termination before execution
-        if let Some(reason) = event_loop.check_termination() {
-            // Per spec: Publish loop.terminate event to observers
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-            handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
-        }
-
-        // Get next hat to execute, with fallback recovery if no pending events
-        let hat_id = match event_loop.next_hat() {
-            Some(id) => {
-                // Reset fallback counter on successful event routing
-                consecutive_fallbacks = 0;
-                id.clone()
-            }
-            None => {
-                // No pending events - try to recover by injecting a fallback event
-                // This triggers the built-in planner to assess the situation
-                consecutive_fallbacks += 1;
-
-                if consecutive_fallbacks > MAX_FALLBACK_ATTEMPTS {
-                    warn!(
-                        attempts = consecutive_fallbacks,
-                        "Fallback recovery exhausted after {} attempts, terminating",
-                        MAX_FALLBACK_ATTEMPTS
-                    );
-                    let reason = TerminationReason::Stopped;
-                    let terminate_event = event_loop.publish_terminate_event(&reason);
-                    log_terminate_event(
-                        &mut event_logger,
-                        event_loop.state().iteration,
-                        &terminate_event,
-                    );
-                    handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-                    // Wait for user to exit TUI (press 'q') on natural completion
-                    if let Some(handle) = tui_handle.take() {
-                        let _ = handle.await;
-                    }
-                    return Ok(reason);
-                }
-
-                if event_loop.inject_fallback_event() {
-                    // Fallback injected successfully, continue to next iteration
-                    // The planner will be triggered and can either:
-                    // - Dispatch more work if tasks remain
-                    // - Output LOOP_COMPLETE if done
-                    // - Determine what went wrong and recover
-                    continue;
-                }
-
-                // Fallback not possible (no planner hat or doesn't subscribe to task.resume)
-                warn!("No hats with pending events and fallback not available, terminating");
-                let reason = TerminationReason::Stopped;
-                // Per spec: Publish loop.terminate event to observers
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(
-                    &mut event_logger,
-                    event_loop.state().iteration,
-                    &terminate_event,
-                );
-                handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-                // Wait for user to exit TUI (press 'q') on natural completion
-                if let Some(handle) = tui_handle.take() {
-                    let _ = handle.await;
-                }
-                return Ok(reason);
-            }
-        };
-
-        let iteration = event_loop.state().iteration + 1;
-
-        // Determine which hat to display in iteration separator
-        // When Ralph is coordinating (hat_id == "ralph"), show the active hat being worked on
-        let display_hat = if hat_id.as_str() == "ralph" {
-            event_loop.get_active_hat_id()
-        } else {
-            hat_id.clone()
-        };
-
-        // Per spec: Print iteration demarcation separator
-        // "Each iteration must be clearly demarcated in the output so users can
-        // visually distinguish where one iteration ends and another begins."
-        // Skip when TUI is enabled - TUI has its own header showing iteration info
-        if tui_state.is_none() {
-            print_iteration_separator(
-                iteration,
-                display_hat.as_str(),
-                event_loop.state().elapsed(),
-                config.event_loop.max_iterations,
-                use_colors,
-            );
-        }
-
-        // Log hat changes with appropriate messaging
-        // Skip in TUI mode - TUI shows hat info in header, and stdout would corrupt display
-        if last_hat.as_ref() != Some(&hat_id) {
-            if tui_state.is_none() {
-                if hat_id.as_str() == "ralph" {
-                    info!("I'm Ralph. Let's do this.");
-                } else {
-                    info!("Putting on my {} hat.", hat_id);
-                }
-            }
-            last_hat = Some(hat_id.clone());
-        }
-        debug!(
-            "Iteration {}/{} — {} active",
-            iteration, config.event_loop.max_iterations, hat_id
-        );
-
-        // Build prompt for this hat
-        let prompt = match event_loop.build_prompt(&hat_id) {
-            Some(p) => p,
-            None => {
-                error!("Failed to build prompt for hat '{}'", hat_id);
-                continue;
-            }
-        };
-
-        // In verbose mode, print the full prompt before execution
-        if verbosity == Verbosity::Verbose {
-            eprintln!("\n{}", "═".repeat(80));
-            eprintln!("📋 PROMPT FOR {} (iteration {})", hat_id, iteration);
-            eprintln!("{}", "─".repeat(80));
-            eprintln!("{}", prompt);
-            eprintln!("{}\n", "═".repeat(80));
-        }
-
-        // Execute the prompt (interactive or autonomous mode)
-        // Get per-adapter timeout from config
-        let timeout_secs = config.adapter_settings(&config.cli.backend).timeout;
-        let timeout = Some(Duration::from_secs(timeout_secs));
-
-        // For TUI mode, get the shared lines buffer for this iteration.
-        // The buffer is owned by TuiState's IterationBuffer, so writes from
-        // TuiStreamHandler appear immediately in the TUI (real-time streaming).
-        let tui_lines: Option<Arc<std::sync::Mutex<Vec<ratatui::text::Line<'static>>>>> =
-            if let Some(ref state) = tui_state {
-                // Start new iteration and get handle to its lines buffer
-                if let Ok(mut s) = state.lock() {
-                    s.start_new_iteration();
-                    s.current_iteration_lines_handle()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        // Race execution against interrupt signal for immediate termination on Ctrl+C
-        let mut interrupt_rx_clone = interrupt_rx.clone();
-        let interrupt_rx_for_pty = interrupt_rx.clone();
-        let tui_lines_for_pty = tui_lines.clone();
-        let execute_future = async {
-            if use_pty {
-                execute_pty(
-                    pty_executor.as_mut(),
-                    &backend,
-                    &config,
-                    &prompt,
-                    user_interactive,
-                    interrupt_rx_for_pty,
-                    verbosity,
-                    tui_lines_for_pty,
-                )
-                .await
-            } else {
-                let executor = CliExecutor::new(backend.clone());
-                let result = executor
-                    .execute(&prompt, stdout(), timeout, verbosity == Verbosity::Verbose)
-                    .await?;
-                Ok(ExecutionOutcome {
-                    output: result.output,
-                    success: result.success,
-                    termination: None,
-                })
-            }
-        };
-
-        let outcome = tokio::select! {
-            result = execute_future => result?,
-            _ = interrupt_rx_clone.changed() => {
-                // Immediately terminate children via process group signal
-                #[cfg(unix)]
-                {
-                    use nix::sys::signal::{killpg, Signal};
-                    use nix::unistd::getpgrp;
-                    let pgid = getpgrp();
-                    debug!("Sending SIGTERM to process group {}", pgid);
-                    let _ = killpg(pgid, Signal::SIGTERM);
-
-                    // Wait briefly for graceful exit, then SIGKILL
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let _ = killpg(pgid, Signal::SIGKILL);
-                }
-
-                let reason = TerminationReason::Interrupted;
-                let terminate_event = event_loop.publish_terminate_event(&reason);
-                log_terminate_event(&mut event_logger, event_loop.state().iteration, &terminate_event);
-                handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-                // Signal TUI to exit immediately on interrupt
-                let _ = terminated_tx.send(true);
-                return Ok(reason);
-            }
-        };
-
-        if let Some(reason) = outcome.termination {
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-            handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
-        }
-
-        let output = outcome.output;
-        let success = outcome.success;
-
-        // Note: TUI lines are now written directly to IterationBuffer during streaming,
-        // so no post-execution transfer is needed.
-
-        // Log events from output before processing
-        log_events_from_output(
-            &mut event_logger,
-            iteration,
-            &hat_id,
-            &output,
-            event_loop.registry(),
-        );
-
-        // Process output
-        if let Some(reason) = event_loop.process_output(&hat_id, &output, success) {
-            // Per spec: Log "All done! {promise} detected." when completion promise found
-            if reason == TerminationReason::CompletionPromise {
-                info!(
-                    "All done! {} detected.",
-                    config.event_loop.completion_promise
-                );
-            }
-            // Per spec: Publish loop.terminate event to observers
-            let terminate_event = event_loop.publish_terminate_event(&reason);
-            log_terminate_event(
-                &mut event_logger,
-                event_loop.state().iteration,
-                &terminate_event,
-            );
-            handle_termination(&reason, event_loop.state(), &config.core.scratchpad);
-            // Wait for user to exit TUI (press 'q') on natural completion
-            if let Some(handle) = tui_handle.take() {
-                let _ = handle.await;
-            }
-            return Ok(reason);
-        }
-
-        // Read events from JSONL that agent may have written
-        if let Err(e) = event_loop.process_events_from_jsonl() {
-            warn!(error = %e, "Failed to read events from JSONL");
-        }
-
-        // Precheck validation: Warn if no pending events after processing output
-        // Per EventLoop doc: "Use has_pending_events after process_output to detect
-        // if the LLM failed to publish an event."
-        if !event_loop.has_pending_events() {
-            let expected = event_loop.get_hat_publishes(&hat_id);
-            debug!(
-                hat = %hat_id.as_str(),
-                expected_topics = ?expected,
-                "No pending events after iteration. Agent may have failed to publish a valid event. \
-                 Expected one of: {:?}. Loop will terminate on next iteration.",
-                expected
-            );
-        }
-
-        // Note: Interrupt handling moved into tokio::select! above for immediate termination
-    }
-}
-
-/// Executes a prompt in PTY mode with raw terminal handling.
-/// Converts PTY termination type to loop termination reason.
-///
-/// In interactive mode, idle timeout signals "iteration complete" rather than
-/// "loop stopped", allowing the event loop to process output and continue.
-///
-/// # Arguments
-/// * `termination_type` - The PTY executor's termination type
-/// * `interactive` - Whether running in interactive mode
-///
-/// # Returns
-/// * `None` - Continue processing (iteration complete)
-/// * `Some(TerminationReason)` - Stop the loop
-fn convert_termination_type(
-    termination_type: ralph_adapters::TerminationType,
-    interactive: bool,
-) -> Option<TerminationReason> {
-    match termination_type {
-        ralph_adapters::TerminationType::Natural => None,
-        ralph_adapters::TerminationType::IdleTimeout => {
-            if interactive {
-                // In interactive mode, idle timeout signals iteration complete,
-                // not loop termination. Let output be processed for events.
-                info!("PTY idle timeout in interactive mode, iteration complete");
-                None
-            } else {
-                warn!("PTY idle timeout reached, terminating loop");
-                Some(TerminationReason::Stopped)
-            }
-        }
-        ralph_adapters::TerminationType::UserInterrupt
-        | ralph_adapters::TerminationType::ForceKill => Some(TerminationReason::Interrupted),
-    }
-}
-
-///
-/// # Arguments
-/// * `backend` - The CLI backend to use for command building
-/// * `config` - Ralph configuration for timeout settings
-/// * `prompt` - The prompt to execute
-/// * `interactive` - The actual execution mode (may differ from config's `default_mode`)
-struct ExecutionOutcome {
-    output: String,
-    success: bool,
-    termination: Option<TerminationReason>,
-}
-
-async fn execute_pty(
-    executor: Option<&mut PtyExecutor>,
-    backend: &CliBackend,
-    config: &RalphConfig,
-    prompt: &str,
-    interactive: bool,
-    interrupt_rx: tokio::sync::watch::Receiver<bool>,
-    verbosity: Verbosity,
-    tui_lines: Option<Arc<std::sync::Mutex<Vec<ratatui::text::Line<'static>>>>>,
-) -> Result<ExecutionOutcome> {
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-
-    // Use provided executor or create a new one
-    // If executor is provided, TUI is connected and owns raw mode management
-    let tui_connected = executor.is_some();
-    let mut temp_executor;
-    let exec = if let Some(e) = executor {
-        e
-    } else {
-        let idle_timeout_secs = if interactive {
-            config.cli.idle_timeout_secs
-        } else {
-            0
-        };
-        let pty_config = PtyConfig {
-            interactive,
-            idle_timeout_secs,
-            ..PtyConfig::from_env()
-        };
-        temp_executor = PtyExecutor::new(backend.clone(), pty_config);
-        &mut temp_executor
-    };
-
-    // Set TUI mode flag when TUI is connected (tui_lines is Some)
-    // This replaces the broken output_rx.is_none() detection in PtyExecutor
-    if tui_lines.is_some() {
-        exec.set_tui_mode(true);
-    }
-
-    // Enter raw mode for interactive mode to capture keystrokes
-    // Skip if TUI is connected - TUI owns raw mode and will manage it
-    if interactive && !tui_connected {
-        enable_raw_mode().context("Failed to enable raw mode")?;
-    }
-
-    // Use scopeguard to ensure raw mode is restored on any exit path
-    // Skip if TUI is connected - TUI owns raw mode
-    let _guard = scopeguard::guard((interactive, tui_connected), |(is_interactive, tui)| {
-        if is_interactive && !tui {
-            let _ = disable_raw_mode();
-        }
-    });
-
-    // Run PTY executor with shared interrupt channel
-    let result = if interactive && tui_lines.is_none() {
-        // Raw interactive mode only when not using TUI (TUI handles its own terminal)
-        exec.run_interactive(prompt, interrupt_rx).await
-    } else if let Some(lines) = tui_lines {
-        // TUI mode: use TuiStreamHandler to capture output for TUI display
-        let verbose = verbosity == Verbosity::Verbose;
-        let mut handler = TuiStreamHandler::with_lines(verbose, lines);
-        exec.run_observe_streaming(prompt, interrupt_rx, &mut handler)
-            .await
-    } else {
-        // Use streaming handler for non-interactive mode (respects verbosity)
-        match verbosity {
-            Verbosity::Quiet => {
-                let mut handler = QuietStreamHandler;
-                exec.run_observe_streaming(prompt, interrupt_rx, &mut handler)
-                    .await
-            }
-            Verbosity::Normal => {
-                if stdout().is_terminal() {
-                    let mut handler = PrettyStreamHandler::new(false);
-                    exec.run_observe_streaming(prompt, interrupt_rx, &mut handler)
-                        .await
-                } else {
-                    let mut handler = ConsoleStreamHandler::new(false);
-                    exec.run_observe_streaming(prompt, interrupt_rx, &mut handler)
-                        .await
-                }
-            }
-            Verbosity::Verbose => {
-                if stdout().is_terminal() {
-                    let mut handler = PrettyStreamHandler::new(true);
-                    exec.run_observe_streaming(prompt, interrupt_rx, &mut handler)
-                        .await
-                } else {
-                    let mut handler = ConsoleStreamHandler::new(true);
-                    exec.run_observe_streaming(prompt, interrupt_rx, &mut handler)
-                        .await
-                }
-            }
-        }
-    };
-
-    match result {
-        Ok(pty_result) => {
-            let termination = convert_termination_type(pty_result.termination, interactive);
-
-            // Use extracted_text for event parsing when available (NDJSON backends like Claude),
-            // otherwise fall back to stripped_output (non-JSON backends or interactive mode).
-            // This fixes event parsing for Claude's stream-json output where event tags like
-            // <event topic="..."> are inside JSON string values and not directly visible.
-            let output_for_parsing = if pty_result.extracted_text.is_empty() {
-                pty_result.stripped_output
-            } else {
-                pty_result.extracted_text
-            };
-            Ok(ExecutionOutcome {
-                output: output_for_parsing,
-                success: pty_result.success,
-                termination,
-            })
-        }
-        Err(e) => {
-            // PTY allocation may have failed - log and continue with error
-            warn!("PTY execution failed: {}, continuing with error status", e);
-            Err(anyhow::Error::new(e))
-        }
-    }
-}
-
-/// Logs events parsed from output to the event history file.
-fn log_events_from_output(
-    logger: &mut EventLogger,
-    iteration: u32,
-    hat_id: &HatId,
-    output: &str,
-    registry: &ralph_core::HatRegistry,
-) {
-    let parser = EventParser::new();
-    let events = parser.parse(output);
-
-    for event in events {
-        // Determine which hat will be triggered by this event
-        let triggered = registry.find_by_trigger(event.topic.as_str());
-
-        // Per spec: Log "Published {topic} → triggers {hat}" at DEBUG level
-        if let Some(triggered_hat) = triggered {
-            debug!("Published {} → triggers {}", event.topic, triggered_hat);
-        } else {
-            debug!("Published {} → no hat triggered", event.topic);
-        }
-
-        let record = EventRecord::new(iteration, hat_id.to_string(), &event, triggered);
-
-        if let Err(e) = logger.log(&record) {
-            warn!("Failed to log event {}: {}", event.topic, e);
-        }
-    }
-}
-
-/// Logs the loop.terminate system event to the event history.
-///
-/// Per spec: loop.terminate is an observer-only event published on loop exit.
-fn log_terminate_event(logger: &mut EventLogger, iteration: u32, event: &Event) {
-    // loop.terminate is published by the orchestrator, not a hat
-    // No hat can trigger on it (it's observer-only)
-    let record = EventRecord::new(iteration, "loop", event, None::<&HatId>);
-
-    if let Err(e) = logger.log(&record) {
-        warn!("Failed to log loop.terminate event: {}", e);
-    }
-}
-
-fn print_termination(reason: &TerminationReason, state: &ralph_core::LoopState, use_colors: bool) {
-    use colors::*;
-
-    // Determine status color and message based on termination reason
-    let (color, icon, label) = match reason {
-        TerminationReason::CompletionPromise => (GREEN, "✓", "Completion promise detected"),
-        TerminationReason::MaxIterations => (YELLOW, "⚠", "Maximum iterations reached"),
-        TerminationReason::MaxRuntime => (YELLOW, "⚠", "Maximum runtime exceeded"),
-        TerminationReason::MaxCost => (YELLOW, "⚠", "Maximum cost exceeded"),
-        TerminationReason::ConsecutiveFailures => (RED, "✗", "Too many consecutive failures"),
-        TerminationReason::LoopThrashing => (RED, "🔄", "Loop thrashing detected"),
-        TerminationReason::ValidationFailure => (RED, "⚠", "Too many malformed JSONL events"),
-        TerminationReason::Stopped => (CYAN, "■", "Manually stopped"),
-        TerminationReason::Interrupted => (YELLOW, "⚡", "Interrupted by signal"),
-    };
-
-    let separator = "─".repeat(58);
-
-    if use_colors {
-        println!("\n{BOLD}┌{separator}┐{RESET}");
-        println!(
-            "{BOLD}│{RESET} {color}{BOLD}{icon}{RESET} Loop terminated: {color}{label}{RESET}"
-        );
-        println!("{BOLD}├{separator}┤{RESET}");
-        println!(
-            "{BOLD}│{RESET}   Iterations:  {CYAN}{}{RESET}",
-            state.iteration
-        );
-        println!(
-            "{BOLD}│{RESET}   Elapsed:     {CYAN}{:.1}s{RESET}",
-            state.elapsed().as_secs_f64()
-        );
-        if state.cumulative_cost > 0.0 {
-            println!(
-                "{BOLD}│{RESET}   Cost:        {CYAN}${:.2}{RESET}",
-                state.cumulative_cost
-            );
-        }
-        println!("{BOLD}└{separator}┘{RESET}");
-    } else {
-        println!("\n+{}+", "-".repeat(58));
-        println!("| {icon} Loop terminated: {label}");
-        println!("+{}+", "-".repeat(58));
-        println!("|   Iterations:  {}", state.iteration);
-        println!("|   Elapsed:     {:.1}s", state.elapsed().as_secs_f64());
-        if state.cumulative_cost > 0.0 {
-            println!("|   Cost:        ${:.2}", state.cumulative_cost);
-        }
-        println!("+{}+", "-".repeat(58));
-    }
-}
-
-/// Gets the last commit info (short SHA and subject) for the summary file.
-fn get_last_commit_info() -> Option<String> {
-    let output = Command::new("git")
-        .args(["log", "-1", "--format=%h: %s"])
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let info = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if info.is_empty() { None } else { Some(info) }
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ralph_core::RalphConfig;
+    use crate::test_support::CwdGuard;
+    use std::path::PathBuf;
 
     #[test]
-    fn test_pty_always_enabled_for_streaming() {
-        // PTY mode is always enabled for real-time streaming output.
-        // This ensures all backends (claude, gemini, kiro, codex, amp) get
-        // streaming output instead of buffered output from CliExecutor.
-        let use_pty = true; // Matches the actual implementation
-
-        // PTY should always be true regardless of backend or mode
-        assert!(use_pty, "PTY should always be enabled for streaming output");
+    fn test_verbosity_cli_quiet() {
+        assert_eq!(Verbosity::resolve(false, true), Verbosity::Quiet);
     }
 
     #[test]
-    fn test_user_interactive_mode_determination() {
-        // user_interactive is determined by default_mode setting, not PTY.
-        // PTY handles output streaming; user_interactive handles input forwarding.
-
-        // Autonomous mode: no user input forwarding
-        let autonomous_interactive = false;
-        assert!(
-            !autonomous_interactive,
-            "Autonomous mode should not forward user input"
-        );
-
-        // Interactive mode with TTY: forward user input
-        let interactive_with_tty = true;
-        assert!(
-            interactive_with_tty,
-            "Interactive mode with TTY should forward user input"
-        );
+    fn test_verbosity_cli_verbose() {
+        assert_eq!(Verbosity::resolve(true, false), Verbosity::Verbose);
     }
 
     #[test]
-    fn test_idle_timeout_interactive_mode_continues() {
-        // Given: interactive mode and IdleTimeout termination
-        let termination_type = ralph_adapters::TerminationType::IdleTimeout;
-        let interactive = true;
-
-        // When: converting termination type
-        let result = convert_termination_type(termination_type, interactive);
-
-        // Then: should return None (allow iteration to continue)
-        assert!(
-            result.is_none(),
-            "Interactive mode idle timeout should return None to allow iteration progression"
-        );
+    fn test_verbosity_default() {
+        assert_eq!(Verbosity::resolve(false, false), Verbosity::Normal);
     }
 
     #[test]
-    fn test_idle_timeout_autonomous_mode_stops() {
-        // Given: autonomous mode and IdleTimeout termination
-        let termination_type = ralph_adapters::TerminationType::IdleTimeout;
-        let interactive = false;
-
-        // When: converting termination type
-        let result = convert_termination_type(termination_type, interactive);
-
-        // Then: should return Some(Stopped)
+    fn test_verbosity_env_quiet() {
         assert_eq!(
-            result,
-            Some(TerminationReason::Stopped),
-            "Autonomous mode idle timeout should return Stopped"
+            Verbosity::resolve_with_env(false, false, true, false),
+            Verbosity::Quiet
         );
     }
 
     #[test]
-    fn test_natural_termination_always_continues() {
-        // Given: Natural termination in any mode
-        let termination_type = ralph_adapters::TerminationType::Natural;
-
-        // When/Then: should return None regardless of mode
-        assert!(
-            convert_termination_type(termination_type.clone(), true).is_none(),
-            "Natural termination should continue in interactive mode"
-        );
-        assert!(
-            convert_termination_type(termination_type, false).is_none(),
-            "Natural termination should continue in autonomous mode"
+    fn test_verbosity_env_verbose() {
+        assert_eq!(
+            Verbosity::resolve_with_env(false, false, false, true),
+            Verbosity::Verbose
         );
     }
 
     #[test]
-    fn test_user_interrupt_always_terminates() {
-        // Given: UserInterrupt termination in any mode
-        let termination_type = ralph_adapters::TerminationType::UserInterrupt;
+    fn test_color_mode_should_use_colors() {
+        assert!(ColorMode::Always.should_use_colors());
+        assert!(!ColorMode::Never.should_use_colors());
+    }
 
-        // When/Then: should return Interrupted regardless of mode
+    #[test]
+    fn test_config_source_parse_builtin() {
+        let source = ConfigSource::parse("builtin:feature");
+        match source {
+            ConfigSource::Builtin(name) => assert_eq!(name, "feature"),
+            _ => panic!("Expected Builtin variant"),
+        }
+    }
+
+    #[test]
+    fn test_config_source_parse_remote_https() {
+        let source = ConfigSource::parse("https://example.com/preset.yml");
+        match source {
+            ConfigSource::Remote(url) => assert_eq!(url, "https://example.com/preset.yml"),
+            _ => panic!("Expected Remote variant"),
+        }
+    }
+
+    #[test]
+    fn test_config_source_parse_remote_http() {
+        let source = ConfigSource::parse("http://example.com/preset.yml");
+        match source {
+            ConfigSource::Remote(url) => assert_eq!(url, "http://example.com/preset.yml"),
+            _ => panic!("Expected Remote variant"),
+        }
+    }
+
+    #[test]
+    fn test_config_source_parse_file() {
+        let source = ConfigSource::parse("ralph.yml");
+        match source {
+            ConfigSource::File(path) => assert_eq!(path, std::path::PathBuf::from("ralph.yml")),
+            _ => panic!("Expected File variant"),
+        }
+    }
+
+    #[test]
+    fn test_config_source_parse_override_scratchpad() {
+        let source = ConfigSource::parse("core.scratchpad=.ralph/feature/scratchpad.md");
+        match source {
+            ConfigSource::Override { key, value } => {
+                assert_eq!(key, "core.scratchpad");
+                assert_eq!(value, ".ralph/feature/scratchpad.md");
+            }
+            _ => panic!("Expected Override variant"),
+        }
+    }
+
+    #[test]
+    fn test_config_source_parse_override_specs_dir() {
+        let source = ConfigSource::parse("core.specs_dir=./my-specs/");
+        match source {
+            ConfigSource::Override { key, value } => {
+                assert_eq!(key, "core.specs_dir");
+                assert_eq!(value, "./my-specs/");
+            }
+            _ => panic!("Expected Override variant"),
+        }
+    }
+
+    #[test]
+    fn test_bot_daemon_parses_global_config_flag() {
+        let cli = Cli::try_parse_from(["ralph", "bot", "daemon", "-c", "ralph.bot.yml"])
+            .expect("CLI parse failed");
+
+        assert!(cli.config.iter().any(|value| value == "ralph.bot.yml"));
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Bot(crate::bot::BotArgs {
+                command: crate::bot::BotCommands::Daemon(_),
+            }))
+        ));
+    }
+
+    #[test]
+    fn test_doctor_parses_command() {
+        let cli = Cli::try_parse_from(["ralph", "doctor"]).expect("CLI parse failed");
+
+        assert!(matches!(cli.command, Some(Commands::Doctor(_))));
+    }
+
+    #[test]
+    fn test_tutorial_parses_command() {
+        let cli = Cli::try_parse_from(["ralph", "tutorial"]).expect("CLI parse failed");
+
+        assert!(matches!(cli.command, Some(Commands::Tutorial(_))));
+    }
+
+    #[test]
+    fn test_tutorial_steps_cover_core_topics() {
+        let steps = tutorial_steps();
+        assert_eq!(steps.len(), 3);
+        assert!(steps.iter().any(|step| step.title.contains("Hats")));
+        assert!(steps.iter().any(|step| step.title.contains("Presets")));
+        assert!(steps.iter().any(|step| step.title.contains("Workflow")));
+    }
+
+    #[test]
+    fn test_config_source_parse_file_with_equals() {
+        // Paths containing '=' but not starting with 'core.' should be treated as files
+        let source = ConfigSource::parse("path/with=equals.yml");
+        match source {
+            ConfigSource::File(path) => {
+                assert_eq!(path, std::path::PathBuf::from("path/with=equals.yml"))
+            }
+            _ => panic!("Expected File variant for path with equals sign"),
+        }
+    }
+
+    #[test]
+    fn test_config_source_parse_core_without_equals() {
+        // "core.field" without '=' should be treated as a file path (will fail to load)
+        let source = ConfigSource::parse("core.field");
+        match source {
+            ConfigSource::File(path) => assert_eq!(path, std::path::PathBuf::from("core.field")),
+            _ => panic!("Expected File variant for core.field without ="),
+        }
+    }
+
+    #[test]
+    fn test_apply_config_overrides_scratchpad() {
+        let mut config = RalphConfig::default();
+        let sources = vec![ConfigSource::Override {
+            key: "core.scratchpad".to_string(),
+            value: ".custom/scratch.md".to_string(),
+        }];
+        apply_config_overrides(&mut config, &sources).unwrap();
+        assert_eq!(config.core.scratchpad, ".custom/scratch.md");
+    }
+
+    #[test]
+    fn test_apply_config_overrides_specs_dir() {
+        let mut config = RalphConfig::default();
+        let sources = vec![ConfigSource::Override {
+            key: "core.specs_dir".to_string(),
+            value: "./specifications/".to_string(),
+        }];
+        apply_config_overrides(&mut config, &sources).unwrap();
+        assert_eq!(config.core.specs_dir, "./specifications/");
+    }
+
+    #[test]
+    fn test_apply_config_overrides_multiple() {
+        let mut config = RalphConfig::default();
+        let sources = vec![
+            ConfigSource::Override {
+                key: "core.scratchpad".to_string(),
+                value: ".custom/scratch.md".to_string(),
+            },
+            ConfigSource::Override {
+                key: "core.specs_dir".to_string(),
+                value: "./my-specs/".to_string(),
+            },
+        ];
+        apply_config_overrides(&mut config, &sources).unwrap();
+        assert_eq!(config.core.scratchpad, ".custom/scratch.md");
+        assert_eq!(config.core.specs_dir, "./my-specs/");
+    }
+
+    #[test]
+    fn test_apply_config_overrides_unknown_field() {
+        // Unknown core.* fields should warn but not error
+        let mut config = RalphConfig::default();
+        let original_scratchpad = config.core.scratchpad.clone();
+        let sources = vec![ConfigSource::Override {
+            key: "core.unknown_field".to_string(),
+            value: "some_value".to_string(),
+        }];
+        // Should not error
+        apply_config_overrides(&mut config, &sources).unwrap();
+        // Original values should be unchanged
+        assert_eq!(config.core.scratchpad, original_scratchpad);
+    }
+
+    #[test]
+    fn test_config_source_parse_non_core_with_equals_is_file() {
+        // Non-core.* prefix with '=' should be treated as file path per spec
+        let source = ConfigSource::parse("event_loop.max_iterations=5");
+        match source {
+            ConfigSource::File(path) => {
+                assert_eq!(
+                    path,
+                    std::path::PathBuf::from("event_loop.max_iterations=5")
+                )
+            }
+            _ => panic!("Expected File variant, not Override"),
+        }
+    }
+
+    #[test]
+    fn test_ensure_scratchpad_directory_creates_nested() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = RalphConfig::default();
+        config.core.workspace_root = temp_dir.path().to_path_buf();
+
+        config.core.scratchpad = "a/b/c/scratchpad.md".to_string();
+
+        let result = ensure_scratchpad_directory(&config);
+        assert!(result.is_ok());
+
+        // Verify directory was created
+        let expected_dir = temp_dir.path().join("a/b/c");
+        assert!(expected_dir.exists());
+    }
+
+    #[test]
+    fn test_ensure_scratchpad_directory_noop_when_exists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = RalphConfig::default();
+        config.core.workspace_root = temp_dir.path().to_path_buf();
+
+        // Pre-create the directory
+        let subdir = temp_dir.path().join("existing");
+        std::fs::create_dir_all(&subdir).unwrap();
+        config.core.scratchpad = "existing/scratchpad.md".to_string();
+
+        // Should succeed without error (no-op)
+        let result = ensure_scratchpad_directory(&config);
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_auto_preflight_dry_run_returns_report() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = RalphConfig::default();
+        config.core.workspace_root = temp_dir.path().to_path_buf();
+        config.features.preflight.enabled = true;
+        config.features.preflight.skip = vec!["git".to_string(), "tools".to_string()];
+        config.cli.backend = "custom".to_string();
+        config.cli.command = Some("definitely-missing-12345".to_string());
+
+        let report = run_auto_preflight(&config, false, false, AutoPreflightMode::DryRun)
+            .await
+            .unwrap();
+
+        let report = report.expect("expected preflight report in dry-run mode");
+        assert!(!report.passed);
+        assert!(report.failures >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_auto_preflight_run_fails_on_check_failure() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = RalphConfig::default();
+        config.core.workspace_root = temp_dir.path().to_path_buf();
+        config.features.preflight.enabled = true;
+        config.features.preflight.skip = vec!["git".to_string(), "tools".to_string()];
+        config.cli.backend = "custom".to_string();
+        config.cli.command = Some("definitely-missing-12345".to_string());
+
+        let err = run_auto_preflight(&config, false, false, AutoPreflightMode::Run)
+            .await
+            .expect_err("expected preflight failure in run mode");
+
+        assert!(err.to_string().contains("Preflight checks failed"));
+    }
+
+    #[test]
+    fn test_partition_config_sources_separates_overrides() {
+        let sources = [
+            ConfigSource::File(PathBuf::from("ralph.yml")),
+            ConfigSource::Override {
+                key: "core.scratchpad".to_string(),
+                value: ".custom/scratchpad.md".to_string(),
+            },
+            ConfigSource::Builtin("tdd".to_string()),
+            ConfigSource::Override {
+                key: "core.specs_dir".to_string(),
+                value: "./specs/".to_string(),
+            },
+        ];
+
+        let (primary, overrides): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .partition(|s| !matches!(s, ConfigSource::Override { .. }));
+
+        assert_eq!(primary.len(), 2); // File + Builtin
+        assert_eq!(overrides.len(), 2); // Two overrides
+        assert!(matches!(primary[0], ConfigSource::File(_)));
+        assert!(matches!(primary[1], ConfigSource::Builtin(_)));
+    }
+
+    #[test]
+    fn test_partition_config_sources_only_overrides() {
+        let sources = [ConfigSource::Override {
+            key: "core.scratchpad".to_string(),
+            value: ".custom/scratchpad.md".to_string(),
+        }];
+
+        let (primary, overrides): (Vec<_>, Vec<_>) = sources
+            .iter()
+            .partition(|s| !matches!(s, ConfigSource::Override { .. }));
+
+        assert_eq!(primary.len(), 0); // No primary sources
+        assert_eq!(overrides.len(), 1); // One override
+    }
+
+    #[test]
+    fn test_load_config_from_file_with_overrides() {
+        // Integration test: load a real config file and apply overrides
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("test.yml");
+        std::fs::write(
+            &config_path,
+            r"
+cli:
+  backend: claude
+core:
+  scratchpad: .agent/scratchpad.md
+  specs_dir: ./specs/
+",
+        )
+        .unwrap();
+
+        let mut config = RalphConfig::from_file(&config_path).unwrap();
+        assert_eq!(config.core.scratchpad, ".agent/scratchpad.md");
+
+        // Apply override
+        let overrides = vec![ConfigSource::Override {
+            key: "core.scratchpad".to_string(),
+            value: ".custom/scratch.md".to_string(),
+        }];
+        apply_config_overrides(&mut config, &overrides).unwrap();
+
+        assert_eq!(config.core.scratchpad, ".custom/scratch.md");
+        assert_eq!(config.core.specs_dir, "./specs/"); // Unchanged
+    }
+
+    /// Regression test for prompt_summary reading file content instead of path.
+    ///
+    /// Previously, when prompt_file was used, the prompt_summary would just
+    /// return the file path string. This caused confusing error messages like
+    /// "Configuration file not found at con..." when the path was displayed.
+    ///
+    /// The fix ensures prompt_summary reads the actual file content.
+    #[test]
+    fn test_prompt_summary_reads_file_content_not_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let prompt_path = temp_dir.path().join("PROMPT.md");
+        let prompt_content = "Build a feature that does amazing things";
+
+        // Write the prompt file
+        std::fs::write(&prompt_path, prompt_content).unwrap();
+
+        // Create config with prompt_file set
+        let mut config = RalphConfig::default();
+        config.event_loop.prompt_file = prompt_path.to_string_lossy().to_string();
+        config.event_loop.prompt = None;
+
+        // Simulate the prompt_summary logic from run_command
+        let prompt_summary = config
+            .event_loop
+            .prompt
+            .clone()
+            .or_else(|| {
+                let prompt_file = &config.event_loop.prompt_file;
+                if prompt_file.is_empty() {
+                    None
+                } else {
+                    let path = std::path::Path::new(prompt_file);
+                    if path.exists() {
+                        std::fs::read_to_string(path).ok()
+                    } else {
+                        None
+                    }
+                }
+            })
+            .map(|p| {
+                if p.len() > 100 {
+                    format!("{}...", &p[..100])
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| "[no prompt]".to_string());
+
+        // Assert: summary contains file content, NOT the file path
+        assert_eq!(prompt_summary, prompt_content);
+        assert!(!prompt_summary.contains("PROMPT.md"));
+        assert!(!prompt_summary.contains(&temp_dir.path().to_string_lossy().to_string()));
+    }
+
+    #[test]
+    fn test_prompt_summary_truncates_long_content() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let prompt_path = temp_dir.path().join("LONG_PROMPT.md");
+        let long_content = "X".repeat(150); // 150 chars, exceeds 100 limit
+
+        std::fs::write(&prompt_path, &long_content).unwrap();
+
+        let mut config = RalphConfig::default();
+        config.event_loop.prompt_file = prompt_path.to_string_lossy().to_string();
+        config.event_loop.prompt = None;
+
+        // Simulate the prompt_summary logic
+        let prompt_summary = config
+            .event_loop
+            .prompt
+            .clone()
+            .or_else(|| {
+                let prompt_file = &config.event_loop.prompt_file;
+                if prompt_file.is_empty() {
+                    None
+                } else {
+                    let path = std::path::Path::new(prompt_file);
+                    if path.exists() {
+                        std::fs::read_to_string(path).ok()
+                    } else {
+                        None
+                    }
+                }
+            })
+            .map(|p| {
+                if p.len() > 100 {
+                    format!("{}...", &p[..100])
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| "[no prompt]".to_string());
+
+        // Assert: truncated to 100 chars + "..."
+        assert_eq!(prompt_summary.len(), 103); // 100 + "..."
+        assert!(prompt_summary.ends_with("..."));
+    }
+
+    #[test]
+    fn test_prompt_summary_returns_no_prompt_for_missing_file() {
+        let mut config = RalphConfig::default();
+        config.event_loop.prompt_file = "/nonexistent/path/PROMPT.md".to_string();
+        config.event_loop.prompt = None;
+
+        // Simulate the prompt_summary logic
+        let prompt_summary = config
+            .event_loop
+            .prompt
+            .clone()
+            .or_else(|| {
+                let prompt_file = &config.event_loop.prompt_file;
+                if prompt_file.is_empty() {
+                    None
+                } else {
+                    let path = std::path::Path::new(prompt_file);
+                    if path.exists() {
+                        std::fs::read_to_string(path).ok()
+                    } else {
+                        None
+                    }
+                }
+            })
+            .map(|p| {
+                if p.len() > 100 {
+                    format!("{}...", &p[..100])
+                } else {
+                    p
+                }
+            })
+            .unwrap_or_else(|| "[no prompt]".to_string());
+
+        // Assert: returns "[no prompt]" for missing file
+        assert_eq!(prompt_summary, "[no prompt]");
+    }
+
+    #[test]
+    fn test_format_preflight_summary_with_failures() {
+        let report = PreflightReport {
+            passed: false,
+            warnings: 1,
+            failures: 1,
+            checks: vec![
+                ralph_core::CheckResult::pass("config", "Config"),
+                ralph_core::CheckResult::warn("backend", "Backend", "Missing"),
+                ralph_core::CheckResult::fail("paths", "Paths", "Missing path"),
+            ],
+        };
+
+        let summary = format_preflight_summary(&report);
+
+        assert!(summary.contains("✓"));
+        assert!(summary.contains("⚠"));
+        assert!(summary.contains("✗"));
+        assert!(summary.contains("(1 failure)"));
+    }
+
+    #[test]
+    fn test_format_preflight_summary_no_checks() {
+        let report = PreflightReport {
+            passed: true,
+            warnings: 0,
+            failures: 0,
+            checks: Vec::new(),
+        };
+
+        let summary = format_preflight_summary(&report);
+
+        assert_eq!(summary, "no checks");
+    }
+
+    #[test]
+    fn test_preflight_failure_detail_strict_includes_warnings() {
+        let report = PreflightReport {
+            passed: false,
+            warnings: 2,
+            failures: 1,
+            checks: Vec::new(),
+        };
+
+        assert_eq!(preflight_failure_detail(&report, false), "1 failure");
         assert_eq!(
-            convert_termination_type(termination_type.clone(), true),
-            Some(TerminationReason::Interrupted),
-            "UserInterrupt should terminate in interactive mode"
-        );
-        assert_eq!(
-            convert_termination_type(termination_type, false),
-            Some(TerminationReason::Interrupted),
-            "UserInterrupt should terminate in autonomous mode"
+            preflight_failure_detail(&report, true),
+            "1 failure, 2 warnings"
         );
     }
 
     #[test]
-    fn test_force_kill_always_terminates() {
-        // Given: ForceKill termination in any mode
-        let termination_type = ralph_adapters::TerminationType::ForceKill;
+    fn test_load_config_with_overrides_applies_override_sources() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::set(temp_dir.path());
+        let config_path = temp_dir.path().join("ralph.yml");
+        std::fs::write(&config_path, "core:\n  scratchpad: .agent/scratchpad.md\n").unwrap();
 
-        // When/Then: should return Interrupted regardless of mode
-        assert_eq!(
-            convert_termination_type(termination_type.clone(), true),
-            Some(TerminationReason::Interrupted),
-            "ForceKill should terminate in interactive mode"
-        );
-        assert_eq!(
-            convert_termination_type(termination_type, false),
-            Some(TerminationReason::Interrupted),
-            "ForceKill should terminate in autonomous mode"
-        );
+        let sources = vec![
+            ConfigSource::File(config_path),
+            ConfigSource::Override {
+                key: "core.scratchpad".to_string(),
+                value: ".custom/scratch.md".to_string(),
+            },
+        ];
+
+        let config = load_config_with_overrides(&sources).unwrap();
+
+        assert_eq!(config.core.scratchpad, ".custom/scratch.md");
+        let expected_root = std::fs::canonicalize(temp_dir.path())
+            .unwrap_or_else(|_| temp_dir.path().to_path_buf());
+        let actual_root = std::fs::canonicalize(&config.core.workspace_root)
+            .unwrap_or_else(|_| config.core.workspace_root.clone());
+        assert_eq!(actual_root, expected_root);
     }
 
     #[test]
-    fn test_build_tui_hat_map_extracts_custom_hats() {
-        // Given: A config with custom hats from pr-review preset
-        let yaml = r#"
-hats:
-  security_reviewer:
-    name: "🔒 Security Reviewer"
-    triggers: ["review.security"]
-    publishes: ["security.done"]
-  correctness_reviewer:
-    name: "🎯 Correctness Reviewer"
-    triggers: ["review.correctness"]
-    publishes: ["correctness.done"]
-  architecture_reviewer:
-    name: "🏗️ Architecture Reviewer"
-    triggers: ["review.architecture", "arch.*"]
-    publishes: ["architecture.done"]
-"#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = ralph_core::HatRegistry::from_config(&config);
+    fn test_load_config_with_overrides_only_overrides_uses_defaults() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::set(temp_dir.path());
 
-        // When: Building the TUI hat map
-        let hat_map = build_tui_hat_map(&registry);
+        let sources = vec![ConfigSource::Override {
+            key: "core.specs_dir".to_string(),
+            value: "custom-specs".to_string(),
+        }];
 
-        // Then: Exact topic patterns should be mapped
-        assert_eq!(hat_map.len(), 3, "Should have 3 exact topic mappings");
+        let config = load_config_with_overrides(&sources).unwrap();
 
-        // Security reviewer
-        assert!(
-            hat_map.contains_key("review.security"),
-            "Should map review.security topic"
-        );
-        let (hat_id, hat_display) = &hat_map["review.security"];
-        assert_eq!(hat_id.as_str(), "security_reviewer");
-        assert_eq!(hat_display, "🔒 Security Reviewer");
-
-        // Correctness reviewer
-        assert!(
-            hat_map.contains_key("review.correctness"),
-            "Should map review.correctness topic"
-        );
-        let (hat_id, hat_display) = &hat_map["review.correctness"];
-        assert_eq!(hat_id.as_str(), "correctness_reviewer");
-        assert_eq!(hat_display, "🎯 Correctness Reviewer");
-
-        // Architecture reviewer - exact topic only
-        assert!(
-            hat_map.contains_key("review.architecture"),
-            "Should map review.architecture topic"
-        );
-        let (hat_id, hat_display) = &hat_map["review.architecture"];
-        assert_eq!(hat_id.as_str(), "architecture_reviewer");
-        assert_eq!(hat_display, "🏗️ Architecture Reviewer");
-
-        // Wildcard patterns should be skipped
-        assert!(
-            !hat_map.contains_key("arch.*"),
-            "Wildcard patterns should not be in the map"
-        );
+        assert_eq!(config.core.specs_dir, "custom-specs");
+        let expected_root = std::fs::canonicalize(temp_dir.path())
+            .unwrap_or_else(|_| temp_dir.path().to_path_buf());
+        let actual_root = std::fs::canonicalize(&config.core.workspace_root)
+            .unwrap_or_else(|_| config.core.workspace_root.clone());
+        assert_eq!(actual_root, expected_root);
     }
 
     #[test]
-    fn test_build_tui_hat_map_empty_registry() {
-        // Given: An empty registry (solo mode)
-        let config = RalphConfig::default();
-        let registry = ralph_core::HatRegistry::from_config(&config);
+    fn test_load_config_with_overrides_missing_file_falls_back_to_defaults() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::set(temp_dir.path());
 
-        // When: Building the TUI hat map
-        let hat_map = build_tui_hat_map(&registry);
+        let sources = vec![ConfigSource::File(PathBuf::from("missing.yml"))];
 
-        // Then: Map should be empty
-        assert_eq!(
-            hat_map.len(),
-            0,
-            "Empty registry should produce empty hat map"
-        );
+        let config = load_config_with_overrides(&sources).unwrap();
+
+        let default = RalphConfig::default();
+        assert_eq!(config.core.scratchpad, default.core.scratchpad);
+        let expected_root = std::fs::canonicalize(temp_dir.path())
+            .unwrap_or_else(|_| temp_dir.path().to_path_buf());
+        let actual_root = std::fs::canonicalize(&config.core.workspace_root)
+            .unwrap_or_else(|_| config.core.workspace_root.clone());
+        assert_eq!(actual_root, expected_root);
     }
 
     #[test]
-    fn test_build_tui_hat_map_skips_wildcard_patterns() {
-        // Given: A config with only wildcard patterns
-        let yaml = r#"
-hats:
-  planner:
-    name: "📋 Planner"
-    triggers: ["task.*", "build.*"]
-    publishes: ["build.task"]
-"#;
-        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
-        let registry = ralph_core::HatRegistry::from_config(&config);
+    fn test_list_directory_contents_handles_nested_paths() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let nested_dir = temp_dir.path().join("one/two");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(temp_dir.path().join("one/file.txt"), "hello").unwrap();
 
-        // When: Building the TUI hat map
-        let hat_map = build_tui_hat_map(&registry);
+        assert!(list_directory_contents(temp_dir.path(), false, 0).is_ok());
+        assert!(list_directory_contents(temp_dir.path(), true, 0).is_ok());
+    }
 
-        // Then: No mappings should be created (all wildcards skipped)
-        assert_eq!(
-            hat_map.len(),
-            0,
-            "Wildcard-only subscriptions should produce empty map"
-        );
-        assert!(!hat_map.contains_key("task.*"));
-        assert!(!hat_map.contains_key("build.*"));
+    #[test]
+    fn test_list_directory_contents_missing_path_returns_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing = temp_dir.path().join("missing");
+
+        assert!(list_directory_contents(&missing, false, 0).is_err());
+    }
+
+    #[test]
+    fn test_print_preflight_summary_handles_failures_and_warnings() {
+        let report = PreflightReport {
+            passed: false,
+            warnings: 1,
+            failures: 1,
+            checks: vec![
+                ralph_core::CheckResult::pass("config", "Config"),
+                ralph_core::CheckResult::warn("backend", "Backend", "Missing"),
+                ralph_core::CheckResult::fail("paths", "Paths", "Missing path"),
+            ],
+        };
+
+        print_preflight_summary(&report, true, "Preflight: ", true);
+        print_preflight_summary(&report, false, "Preflight: ", false);
+    }
+
+    fn default_run_args() -> RunArgs {
+        RunArgs {
+            prompt_text: None,
+            backend: Some("claude".to_string()),
+            prompt_file: None,
+            max_iterations: None,
+            completion_promise: None,
+            dry_run: false,
+            continue_mode: false,
+            no_tui: true,
+            autonomous: false,
+            idle_timeout: None,
+            exclusive: false,
+            no_auto_merge: false,
+            skip_preflight: true,
+            verbose: false,
+            quiet: false,
+            record_session: None,
+            custom_args: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_command_continue_missing_scratchpad_returns_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::set(temp_dir.path());
+
+        let mut args = default_run_args();
+        args.continue_mode = true;
+
+        let err = run_command(&[], false, ColorMode::Never, args)
+            .await
+            .expect_err("expected missing scratchpad error");
+        assert!(err.to_string().contains("scratchpad not found"));
+    }
+
+    #[tokio::test]
+    async fn test_run_command_dry_run_inline_prompt_skips_execution() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard::set(temp_dir.path());
+
+        let mut args = default_run_args();
+        args.dry_run = true;
+        args.prompt_text = Some("Test inline prompt".to_string());
+
+        run_command(&[], false, ColorMode::Never, args)
+            .await
+            .expect("dry run should succeed");
     }
 }
